@@ -9,6 +9,8 @@ import { parseArgs, promisify } from "node:util"
 import { AoeClient, createPair, discoverPair, findActiveWorktreeSession, validatePair } from "./lib/aoe.mjs"
 import { assertHarnessAvailable, loadHarnessConfig, loadLaneConfig, provisionConfiguredWorktreeFiles, provisionWorktreeHarnessRequirements, resolveHarness, resolveHarnessModel } from "./lib/harnesses.mjs"
 import { ReviewLoopCoordinator } from "./lib/coordinator.mjs"
+import { CodeRabbitReviewQueue } from "./lib/coderabbit.mjs"
+import { PR_FEEDBACK_INTERVAL_MS } from "./lib/pr-feedback.mjs"
 import { readHandoff, validateWorkflowHandoff } from "./lib/handoff.mjs"
 import { publishHandoff, validateHandoffCommit } from "./lib/handoff-publish.mjs"
 import { closeLane, issueOpeningPrompt, planOpeningPrompt, recoverLane, registerLane, setLaneLimits, startExistingLane, startLane, worktreeForIssue } from "./lib/lane.mjs"
@@ -172,8 +174,11 @@ async function start({ values, state, config }) {
 }
 
 async function watch({ values, state, aoe = new AoeClient() }) {
-  const coordinator = new ReviewLoopCoordinator({ aoe, state, pollPrFeedback: true })
   const interval = positiveInteger(values.interval, DEFAULT_INTERVAL_MS, "--interval")
+  const hourlyLimit = positiveInteger(process.env.TARS_CODERABBIT_REVIEWS_PER_HOUR, 1, "TARS_CODERABBIT_REVIEWS_PER_HOUR")
+  const codeRabbitPollInterval = Math.max(1, Math.min(PR_FEEDBACK_INTERVAL_MS, Math.floor(60 * 60_000 / hourlyLimit)))
+  const codeRabbitQueue = new CodeRabbitReviewQueue({ state, hourlyLimit })
+  const coordinator = new ReviewLoopCoordinator({ aoe, state, pollPrFeedback: true, codeRabbitQueue, codeRabbitPollInterval })
   const processOnce = async () => {
     const results = await coordinator.processAll()
     for (const result of results) console.log(watchLogLine(`${result.action}: ${result.id ?? result.event.handoff.metadata.id}`))

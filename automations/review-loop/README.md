@@ -54,6 +54,30 @@ submission in SQLite, so a watcher restart does not repeat a successful
 dispatch and a later review can start another round. Failed sends are eligible
 again on the next poll. Dispatch records track delivery to AoE.
 
+## Retry rate-limited CodeRabbit reviews
+
+`tars watch` also checks open, non-draft PRs on registered lane branches,
+including approved lanes waiting for PR feedback. It skips blocked lanes and
+lanes with invalid handoffs. A CodeRabbit rate-limit notice supplies the wait
+time, and the CodeRabbit check must still report a limit on the current PR head.
+
+After the reported wait, the watcher posts `@coderabbitai review` on the oldest
+eligible PR. It requests one review at a time and logs the comment URL. SQLite
+records requests before posting, so watcher restarts preserve the rolling
+allowance and avoid requesting a review twice for the same blocked check. If
+CodeRabbit reports another limit, the queue observes the new wait time.
+
+The default allowance for TARS is one request per rolling hour. Set a higher
+cap when starting the watcher if your CodeRabbit plan allows it:
+
+```sh
+TARS_CODERABBIT_REVIEWS_PER_HOUR=5 tars watch
+```
+
+This cap applies across all lanes using the shared TARS state database. Manual
+and automatic reviews can use CodeRabbit's allowance in the meantime, so
+CodeRabbit's latest limit notice can delay the queue.
+
 ## Create and manage lanes
 
 When a lane creates a new AoE session, TARS waits for the agent's terminal UI

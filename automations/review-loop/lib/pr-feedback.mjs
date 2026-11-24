@@ -20,7 +20,7 @@ query($id: ID!, $endCursor: String) {
               body url fullDatabaseId
               pullRequestReview {
                 id body url state submittedAt authorCanPushToRepository
-                author { __typename login }
+                author { login }
               }
             }
           }
@@ -30,7 +30,7 @@ query($id: ID!, $endCursor: String) {
   }
 }`
 
-/** Read unresolved inline threads from submitted reviews by users with push access. */
+/** Read unresolved inline threads from submitted reviews by accounts with push access. */
 export async function readPrFeedback(worktreePath, { exec = execFileAsync } = {}) {
   const gh = async (args) => {
     const { stdout } = await exec("gh", args, { cwd: worktreePath, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })
@@ -54,7 +54,7 @@ export async function readPrFeedback(worktreePath, { exec = execFileAsync } = {}
       const comment = thread.comments.nodes[0]
       const review = comment?.pullRequestReview
       if (thread.isResolved || !review?.submittedAt || !["APPROVED", "COMMENTED", "CHANGES_REQUESTED"].includes(review.state)) continue
-      if (!review.authorCanPushToRepository || review.author?.__typename !== "User") continue
+      if (!review.authorCanPushToRepository || !review.author?.login) continue
 
       const key = `pr-feedback:${review.id}:${review.submittedAt}`
       if (!reviews.has(key)) {

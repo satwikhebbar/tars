@@ -31,18 +31,37 @@ export function startClaimRenewal(renew, intervalMs = CLAIM_RENEW_MS) {
 
 /** Coordinates one persisted author/reviewer pair per worktree through durable handoff files. */
 export class ReviewLoopCoordinator {
-  constructor({ aoe, state, pollPrFeedback = false, validateCommit = validateHandoffCommit }) {
+  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit }) {
     this.aoe = aoe
     this.state = state
     this.validateCommit = validateCommit
     this.pollPrFeedback = pollPrFeedback
     this.nextPrFeedbackPoll = new Map()
+    this.codeRabbitQueue = codeRabbitQueue
+    this.codeRabbitPollInterval = codeRabbitPollInterval
+    this.nextCodeRabbitPoll = 0
   }
 
   async processAll() {
     const results = []
     for (const lane of this.state.lanes()) results.push(...(await this.processLane(lane)))
+    results.push(...await this.processCodeRabbit())
     return results
+  }
+
+  async processCodeRabbit() {
+    if (!this.codeRabbitQueue || Date.now() < this.nextCodeRabbitPoll) return []
+    const claim = "coderabbit:review-queue"
+    const token = this.state.claimLane(claim)
+    if (!token) return []
+    const renewal = startClaimRenewal(() => this.state.renewLaneClaim(claim, token))
+    this.nextCodeRabbitPoll = Date.now() + this.codeRabbitPollInterval
+    try {
+      return await this.codeRabbitQueue.poll()
+    } finally {
+      renewal.stop()
+      this.state.releaseLane(claim, token)
+    }
   }
 
   async processLane(lane) {

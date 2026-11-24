@@ -72,6 +72,15 @@ export class StateStore {
         worktree_path TEXT PRIMARY KEY,
         issue_url TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS coderabbit_review_requests (
+        pr_url TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        check_id TEXT NOT NULL,
+        requested_at INTEGER NOT NULL,
+        comment_url TEXT,
+        rate_limited INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (pr_url, head_sha, check_id)
+      );
     `)
     for (const column of ["dispatch_id TEXT", "boundary_kind TEXT NOT NULL DEFAULT 'prompt'", "destination_role TEXT"]) {
       try { this.database.exec(`ALTER TABLE dispatched_events ADD COLUMN ${column}`) }
@@ -229,6 +238,35 @@ export class StateStore {
 
   laneIssue(worktreePath) {
     return this.database.prepare("SELECT issue_url FROM lane_issues WHERE worktree_path = ?").get(worktreePath)?.issue_url
+  }
+
+  codeRabbitRequestsSince(since) {
+    return this.database.prepare(`
+      SELECT pr_url AS prUrl, head_sha AS headSha, check_id AS checkId, requested_at AS requestedAt
+      FROM coderabbit_review_requests WHERE requested_at > ? AND rate_limited = 0
+      ORDER BY requested_at DESC
+    `).all(since)
+  }
+
+  reserveCodeRabbitRequest(candidate, now) {
+    return this.database.prepare(`
+      INSERT OR IGNORE INTO coderabbit_review_requests (pr_url, head_sha, check_id, requested_at)
+      VALUES (?, ?, ?, ?)
+    `).run(candidate.prUrl, candidate.headSha, candidate.checkId, now).changes > 0
+  }
+
+  recordCodeRabbitComment({ prUrl, headSha, checkId }, commentUrl) {
+    this.database.prepare(`
+      UPDATE coderabbit_review_requests SET comment_url = ?
+      WHERE pr_url = ? AND head_sha = ? AND check_id = ?
+    `).run(commentUrl, prUrl, headSha, checkId)
+  }
+
+  rejectCodeRabbitRequest({ prUrl, headSha, checkId }) {
+    this.database.prepare(`
+      UPDATE coderabbit_review_requests SET rate_limited = 1
+      WHERE pr_url = ? AND head_sha = ? AND check_id = ?
+    `).run(prUrl, headSha, checkId)
   }
 
   hasDispatched(worktreePath, eventKey) {
