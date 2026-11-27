@@ -511,9 +511,11 @@ test("OpenCode capture config preserves existing settings and sets role models",
 test("starts a planning lane with OpenCode's configured Plan agent", async () => {
   const aoe = new FakeAoe()
   const state = new FakeState()
+  const captureRuntime = new FakeCaptureRuntime()
   await startLane({
     aoe,
     state,
+    captureRuntime,
     repoPath: "/repo",
     issue: { number: 44, title: "Add calendar export" },
     branch: "issue/44-add-calendar-export",
@@ -523,7 +525,10 @@ test("starts a planning lane with OpenCode's configured Plan agent", async () =>
     planModel: "deepseek/v4-pro",
     openingPrompt: "plan",
   })
-  assert.deepEqual(aoe.extraArgs, ["--agent", "tars-plan", "--model", "deepseek/v4-pro"])
+  assert.equal(JSON.parse(captureRuntime.started[0].config).default_agent, "tars-plan")
+  assert.equal(state.entries[0].authorEvidence.aoeSessionId, state.entries[0].authorSessionId)
+  assert.match(state.entries[0].authorEvidence.nativeSessionId, /^ses_/)
+  assert.equal(state.entries[0].investigationCapture, "off")
   assert.equal(state.entries[0].phase, "planning")
 })
 

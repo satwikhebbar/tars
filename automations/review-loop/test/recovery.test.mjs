@@ -491,6 +491,20 @@ test("a compacting lane is in flight while the plan-to-build transition runs", a
   fixture.state.close()
 })
 
+test("a failed compaction can be explicitly retried under the lane claim", async () => {
+  const fixture = await laneFixture({ state: "compacting", phase: "compacting", planning: "required", planVerdictId: "verdict" })
+  const path = join(fixture.worktree, ".agent-handoff", "inbox", "verdict.md")
+  await writeWorkflowHandoff(fixture.worktree, "inbox/verdict.md", `id: verdict\ntype: plan-review-verdict\ncreated_by: codex\nworkflow_id: 53\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 3`)
+  fixture.state.saveLane({ ...fixture.state.lane(fixture.worktree), authorEvidence: { harness: "opencode", nativeSessionId: "ses_native", aoeSessionId: "opencode-1" }, transitionHandoffPath: path, transitionWorkflowId: "53", transitionCompaction: { status: "failed", reason: "timed out" } })
+  fixture.state.markDispatched(fixture.worktree, "plan-verdict:verdict:approved")
+  fixture.aoe.compactOpenCode = async (sessionId) => fixture.aoe.sent.push({ sessionId })
+  const result = await resumeLane({ aoe: fixture.aoe, state: fixture.state, worktreePath: fixture.worktree, retryCompaction: true, validateCommit: async () => [] })
+  assert.equal(result.action.action, "sent:author:compact")
+  assert.equal(fixture.state.lane(fixture.worktree).transitionCompaction.status, "requested")
+  assert.equal(fixture.aoe.sent.length, 1)
+  fixture.state.close()
+})
+
 test("a lane claimed by another dispatcher refuses dispatch and the watcher skips it", async () => {
   const fixture = await laneFixture()
   await writeWorkflowHandoff(

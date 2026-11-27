@@ -34,6 +34,7 @@ export class StateStore {
         transition_handoff_path TEXT,
         transition_workflow_id TEXT,
         transition_requested_at TEXT,
+        transition_compaction_json TEXT,
         plan_verdict_path TEXT,
         plan_verdict_id TEXT,
         iteration_count INTEGER NOT NULL DEFAULT 1,
@@ -97,6 +98,7 @@ export class StateStore {
       "transition_handoff_path TEXT",
       "transition_workflow_id TEXT",
       "transition_requested_at TEXT",
+      "transition_compaction_json TEXT",
       "plan_verdict_path TEXT",
       "plan_verdict_id TEXT",
       "iteration_count INTEGER NOT NULL DEFAULT 1",
@@ -142,8 +144,8 @@ export class StateStore {
     const authorTool = lane.authorTool ?? "opencode"
     const reviewerTool = lane.reviewerTool ?? "codex"
     this.database
-      .prepare(`INSERT INTO lanes (worktree_path, opencode_session_id, codex_session_id, author_session_id, reviewer_session_id, author_harness, reviewer_harness, author_tool, reviewer_tool, state, max_rounds, planning, planning_source, planning_reason, phase, plan_model, author_model, reviewer_model, transition_handoff_path, transition_workflow_id, transition_requested_at, plan_verdict_path, plan_verdict_id, iteration_count, current_iteration, review_budget, review_budget_consumed, pr_review_reserve, invalid_resume_state, invalid_resume_phase, investigation_capture, author_evidence_json, reviewer_evidence_json, updated_at)
-        VALUES (${Array(34).fill("?").join(", ")})
+      .prepare(`INSERT INTO lanes (worktree_path, opencode_session_id, codex_session_id, author_session_id, reviewer_session_id, author_harness, reviewer_harness, author_tool, reviewer_tool, state, max_rounds, planning, planning_source, planning_reason, phase, plan_model, author_model, reviewer_model, transition_handoff_path, transition_workflow_id, transition_requested_at, transition_compaction_json, plan_verdict_path, plan_verdict_id, iteration_count, current_iteration, review_budget, review_budget_consumed, pr_review_reserve, invalid_resume_state, invalid_resume_phase, investigation_capture, author_evidence_json, reviewer_evidence_json, updated_at)
+        VALUES (${Array(35).fill("?").join(", ")})
         ON CONFLICT(worktree_path) DO UPDATE SET
           author_session_id = excluded.author_session_id,
           reviewer_session_id = excluded.reviewer_session_id,
@@ -163,6 +165,7 @@ export class StateStore {
           transition_handoff_path = excluded.transition_handoff_path,
           transition_workflow_id = excluded.transition_workflow_id,
           transition_requested_at = excluded.transition_requested_at,
+          transition_compaction_json = excluded.transition_compaction_json,
           plan_verdict_path = excluded.plan_verdict_path,
           plan_verdict_id = excluded.plan_verdict_id,
           iteration_count = excluded.iteration_count,
@@ -198,6 +201,7 @@ export class StateStore {
         lane.transitionHandoffPath ?? null,
         lane.transitionWorkflowId ?? null,
         lane.transitionRequestedAt ?? null,
+        lane.transitionCompaction ? JSON.stringify(lane.transitionCompaction) : null,
         lane.planVerdictPath ?? null,
         lane.planVerdictId ?? null,
         lane.iterationCount ?? 1,
@@ -309,6 +313,18 @@ export class StateStore {
     }
   }
 
+  resetCompactionTransition(worktreePath, eventKey, lane) {
+    this.database.exec("BEGIN IMMEDIATE")
+    try {
+      this.clearDispatched(worktreePath, eventKey)
+      this.saveLane(lane)
+      this.database.exec("COMMIT")
+    } catch (error) {
+      this.database.exec("ROLLBACK")
+      throw error
+    }
+  }
+
   /** Returns dispatched event keys and their recorded delivery timestamps. */
   dispatchedEvents(worktreePath) {
     const rows = this.database
@@ -410,6 +426,7 @@ function toLane(row) {
     transitionHandoffPath: row.transition_handoff_path,
     transitionWorkflowId: row.transition_workflow_id,
     transitionRequestedAt: row.transition_requested_at,
+    transitionCompaction: row.transition_compaction_json ? JSON.parse(row.transition_compaction_json) : null,
     planVerdictPath: row.plan_verdict_path,
     planVerdictId: row.plan_verdict_id,
     iterationCount: row.iteration_count,

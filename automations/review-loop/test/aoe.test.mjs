@@ -99,6 +99,7 @@ test("parses only AoE trash session IDs", () => {
 test("reads the selected OpenCode agent from the terminal footer", () => {
   assert.equal(agentLabelFromCapture("old output\n  Tars-Plan · DeepSeek V4 Flash\n"), "tars-plan")
   assert.equal(agentLabelFromCapture("old output\n  Build · DeepSeek V4 Flash\n"), "build")
+  assert.equal(agentLabelFromCapture("  ┃  Tars-Plan · DeepSeek V4 Flash\n"), "tars-plan")
 })
 
 test("waits for a fresh Codex model confirmation in the requested session", async () => {
@@ -122,6 +123,41 @@ test("cycles the live OpenCode session until the requested primary agent is visi
   const client = new SwitchAoe(["Tars-Plan · model", "Build · model"])
   await client.switchAgent("session-1", "build", { pollIntervalMs: 0 })
   assert.deepEqual(client.keys, ["Tab"])
+})
+
+test("invokes the OpenCode compaction shortcut as a single key sequence", async () => {
+  const client = new AoeClient()
+  const calls = []
+  client.sendKey = async (...args) => calls.push(args)
+  await client.compactOpenCode("author")
+  assert.deepEqual(calls, [["author", "C-x", "c"]])
+})
+
+test("targets the unique AoE pane even when OpenCode is running under a shell wrapper", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tars-tmux-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const command = join(root, "tmux")
+  const log = join(root, "calls")
+  await writeFile(command, `#!${process.execPath}\nconst fs = require("node:fs")\nconst args = process.argv.slice(2)\nfs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n")\nif (args[0] === "list-panes") process.stdout.write("aoe_12345678\\t%12\\nother_87654321\\t%13\\n")\n`)
+  await chmod(command, 0o755)
+  const client = new AoeClient("aoe", command)
+  client.captureSession = async () => ({ content: "Tars-Plan · model" })
+  await client.sendKey("1234567890abcdef", "Tab")
+  const calls = (await readFile(log, "utf8")).trim().split("\n").map(JSON.parse)
+  assert.deepEqual(calls[1], ["send-keys", "-t", "%12", "Tab"])
+})
+
+test("refuses to send keys when pane selection or the OpenCode footer is ambiguous", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tars-tmux-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const command = join(root, "tmux")
+  await writeFile(command, `#!${process.execPath}\nprocess.stdout.write("aoe_12345678\\t%12\\naoe_12345678\\t%13\\n")\n`)
+  await chmod(command, 0o755)
+  const client = new AoeClient("aoe", command)
+  await assert.rejects(client.sendKey("1234567890abcdef", "Tab"), /found 2/)
+  await writeFile(command, `#!${process.execPath}\nprocess.stdout.write("aoe_12345678\\t%12\\n")\n`)
+  client.captureSession = async () => ({ content: "zsh prompt" })
+  await assert.rejects(client.sendKey("1234567890abcdef", "Tab"), /Could not verify/)
 })
 
 function sessions() {

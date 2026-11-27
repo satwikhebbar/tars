@@ -83,6 +83,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
   const codexPlanningModel = planning === "required" && roles.author.key === "codex" ? planModel : undefined
   const authorLaunchArgs = openCodePlanning ? ["--agent", "tars-plan", ...modelArgs(planModel)] : modelArgs(codexPlanningModel ?? authorModel)
   const capture = investigationCapture ? await prepareCapture({ roles, codexHome: captureHome }) : null
+  let authorNative = null
   let author
   let reviewer
   let worktreePath
@@ -106,14 +107,16 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       { harness: roles.reviewer, model: reviewerModel, role: "reviewer" },
       { harness: roles.author, model: planModel, role: "planning" },
     ], { cwd: worktreePath })
-    if (capture && roles.author.key === "opencode") {
-      capture.roles.author = await createOpenCodeEvidence({
+    if (roles.author.key === "opencode" && (capture || openCodePlanning)) {
+      authorNative = await createOpenCodeEvidence({
         worktreePath, role: "author", model: authorModel, harness: roles.author,
         agent: planning === "required" ? "tars-plan" : "build", buildModel: authorModel, planModel, runtime: captureRuntime,
       })
+      if (capture) capture.roles.author = authorNative
       await aoe.removeSession(author.id, { purge: true })
       author = null
-      author = await aoe.attachWorktreeSession(repoPath, branch, worktreeName, openCodeAttachCommand(capture.roles.author), { group })
+      author = await aoe.attachWorktreeSession(repoPath, branch, worktreeName, openCodeAttachCommand(authorNative), { group })
+      authorNative.aoeSessionId = author.id
     } else {
       await aoe.startSession(author.id)
     }
@@ -126,6 +129,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       group,
       command: roles.reviewer.key === "opencode" && capture ? openCodeAttachCommand(capture.roles.reviewer) : captureLaunchCommand(roles.reviewer, capture?.roles.reviewer),
     })
+    if (capture?.roles.reviewer?.harness === "opencode") capture.roles.reviewer.aoeSessionId = reviewer.id
     state.saveLane({
       worktreePath,
       authorSessionId: author.id,
@@ -146,7 +150,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       authorModel: authorModel ?? null,
       reviewerModel: reviewerModel ?? null,
       investigationCapture: capture?.mode ?? "off",
-      authorEvidence: capture?.roles.author ?? null,
+      authorEvidence: capture?.roles.author ?? authorNative,
       reviewerEvidence: capture?.roles.reviewer ?? null,
     })
     if (issue.url) state.bindLaneIssue?.(worktreePath, issueKey(issue.url))
@@ -156,7 +160,10 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
     if (capture) state.markDispatched(worktreePath, "lane-start", { dispatchId: opening.id, destinationRole: "author" })
     return { worktreePath, authorSessionId: author.id, reviewerSessionId: reviewer.id, opencodeSessionId: author.id, codexSessionId: reviewer.id }
   } catch (error) {
-    if (!registered) await cleanupFailedStart({ aoe, author, reviewer, worktreePath, repoPath, branch, capture, captureRuntime })
+    if (!registered) {
+      await cleanupFailedStart({ aoe, author, reviewer, worktreePath, repoPath, branch, capture, captureRuntime })
+      if (!capture) await stopOpenCodeServer(authorNative, captureRuntime).catch(() => {})
+    }
     throw error
   }
 }
@@ -218,7 +225,7 @@ export async function closeLane({ aoe, state, worktreePath, force = false }) {
   const expectedIds = new Set([lane.authorSessionId, lane.reviewerSessionId])
   const trashedIds = await aoe.listTrashedSessionIds?.() ?? new Set()
   if ([...expectedIds].every((sessionId) => trashedIds.has(sessionId))) {
-    if (lane.investigationCapture === "capture" && lane.authorHarness === "opencode") {
+    if (lane.authorEvidence?.harness === "opencode" || (lane.investigationCapture === "capture" && lane.authorHarness === "opencode")) {
       await removeRetainedCaptureWorktree(worktreePath, { force })
     }
     await aoe.deleteGroup(groupForWorktree(worktreePath))
@@ -245,7 +252,7 @@ export async function closeLane({ aoe, state, worktreePath, force = false }) {
     throw new Error(`AoE session ${reviewer.id} is no longer the registered reviewer session for ${worktreePath}.`)
   }
   if (!author && !reviewer) {
-    if (lane.investigationCapture === "capture" && lane.authorHarness === "opencode" && await pathExists(worktreePath)) {
+    if ((lane.authorEvidence?.harness === "opencode" || (lane.investigationCapture === "capture" && lane.authorHarness === "opencode")) && await pathExists(worktreePath)) {
       await removeRetainedCaptureWorktree(worktreePath, { force })
       await aoe.deleteGroup(groupForWorktree(worktreePath))
       await stopOpenCodeServer(lane.authorEvidence)
@@ -262,7 +269,7 @@ export async function closeLane({ aoe, state, worktreePath, force = false }) {
     await assertStoppedDeadSessions(aoe, [lane.authorSessionId, lane.reviewerSessionId])
   }
 
-  if (!force && lane.investigationCapture === "capture" && lane.authorHarness === "opencode" && await pathExists(worktreePath)) {
+  if (!force && (lane.authorEvidence?.harness === "opencode" || (lane.investigationCapture === "capture" && lane.authorHarness === "opencode")) && await pathExists(worktreePath)) {
     const { stdout } = await execFileAsync("git", ["-C", worktreePath, "status", "--porcelain", "--untracked-files=all"])
     if (stdout.trim()) throw new Error(`Refusing to close ${worktreePath}: worktree has modified or untracked files; commit them or use --force.`)
   }
@@ -278,7 +285,7 @@ export async function closeLane({ aoe, state, worktreePath, force = false }) {
     force,
     purge: true,
   })
-  if (lane.investigationCapture === "capture" && lane.authorHarness === "opencode") {
+  if (lane.authorEvidence?.harness === "opencode" || (lane.investigationCapture === "capture" && lane.authorHarness === "opencode")) {
     await removeRetainedCaptureWorktree(worktreePath, { force })
   }
   await aoe.deleteGroup(groupForWorktree(worktreePath))
@@ -347,7 +354,7 @@ export async function recoverLane({ aoe, state, worktreePath, role, captureRunti
   await aoe.moveSessionToGroup(sessionId, groupForWorktree(worktreePath))
   const runtime = (await aoe.runtimeSessions({ includeDead: true })).find((entry) => entry.session === sessionId)
   const started = runtime?.state !== "running"
-  if (started && lane.investigationCapture === "capture") {
+  if (started && (lane.investigationCapture === "capture" || lane[`${role}Evidence`]?.harness === "opencode")) {
     const evidenceKey = role === "author" ? "authorEvidence" : "reviewerEvidence"
     const refreshed = await ensureOpenCodeServer({ evidence: lane[evidenceKey], worktreePath, runtime: captureRuntime })
     if (refreshed !== lane[evidenceKey]) {

@@ -23,7 +23,7 @@ test("persists resolved harness snapshots and ignores unbound legacy rows", asyn
     state: "watching", maxRounds: 5, planning: "not_required", phase: "building", planModel: null,
     planningSource: "legacy", planningReason: null,
     authorModel: null, reviewerModel: null,
-    transitionHandoffPath: null, transitionWorkflowId: null, transitionRequestedAt: null,
+    transitionHandoffPath: null, transitionWorkflowId: null, transitionRequestedAt: null, transitionCompaction: null,
     planVerdictPath: null, planVerdictId: null, iterationCount: 1, currentIteration: 1,
     reviewBudget: null, reviewBudgetConsumed: 0, prReviewReserve: 0,
     invalidResumeState: null, invalidResumePhase: null,

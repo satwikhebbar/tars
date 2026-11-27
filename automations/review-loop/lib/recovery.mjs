@@ -103,6 +103,16 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
     return finish("inactive_sessions", detail)
   }
 
+  if (lane.phase === "compacting" && lane.transitionHandoffPath) {
+    if (!lane.transitionCompaction) return finish("ambiguous", "legacy compaction transition has no completion evidence; inspect the author session before reconciling")
+    if (lane.transitionCompaction.status === "failed") return finish("ambiguous", `${lane.transitionCompaction.reason}; inspect the author session before reconciling`)
+    const verdict = allHandoffs.map(classifyEvent).find((event) => event?.handoff.metadata.id === lane.planVerdictId && event.reviewKind === "plan")
+    if (!verdict || !dispatched.has(verdict.key)) {
+      return finish("ambiguous", "compaction delivery was not journaled; inspect the author session before reconciling the transition")
+    }
+    return finish("in_flight", "plan-to-build compact transition is in progress")
+  }
+
   const overLimit = events.filter(
     (event) => !dispatched.has(event.key) && laneLimitViolation(lane, event) && matchesCurrentIteration(lane, event),
   )
@@ -218,8 +228,29 @@ function pendingVerdict(analysis, lane, event, session, dispatched) {
  * or `createSessions` is set, and each flag enables exactly one recovery action
  * only when the evidence supports it.
  */
-export async function resumeLane({ aoe, state, worktreePath, dispatch = false, unblock = false, createSessions = false, captureRuntime, validateCommit }) {
+export async function resumeLane({ aoe, state, worktreePath, dispatch = false, unblock = false, createSessions = false, retryCompaction = false, captureRuntime, validateCommit }) {
   let analysis = await analyzeLane({ aoe, state, worktreePath })
+
+  if (retryCompaction) {
+    const token = state.claimLane(worktreePath)
+    if (!token) throw new Error(`Cannot retry compaction: lane ${worktreePath} is claimed`)
+    const renewal = startClaimRenewal(() => state.renewLaneClaim(worktreePath, token))
+    try {
+      analysis = await analyzeLane({ aoe, state, worktreePath })
+      const lane = analysis.lane
+      if (lane.phase !== "compacting" || analysis.verdict !== "ambiguous") throw new Error("Compaction can be retried only after an ambiguous or failed transition has been inspected")
+      const events = (await readAllHandoffs(worktreePath)).map(classifyEvent).filter(Boolean)
+      const verdict = events.find((event) => event.handoff.metadata.id === lane.planVerdictId && event.reviewKind === "plan")
+      if (!verdict) throw new Error("Cannot locate the plan verdict for the compaction transition")
+      state.resetCompactionTransition(worktreePath, verdict.key, { ...lane, state: "planning", phase: "planning", transitionHandoffPath: null, transitionWorkflowId: null, transitionRequestedAt: null, transitionCompaction: null })
+      const coordinator = new ReviewLoopCoordinator({ aoe, state, validateCommit })
+      const result = await coordinator.dispatchLane(state.lane(worktreePath))
+      return { analysis: await analyzeLane({ aoe, state, worktreePath }), action: result[0] ?? null }
+    } finally {
+      renewal.stop()
+      state.releaseLane(worktreePath, token)
+    }
+  }
 
   if (createSessions) {
     if (analysis.verdict !== "sessions_missing") {
@@ -296,6 +327,7 @@ async function recreateMissingSessions({ aoe, state, lane, captureRuntime }) {
     try {
       const author = await aoe.addSession(lane.worktreePath, lane.authorTool, `Review loop author resume (${suffix})`, { ...options, group })
       updated.authorSessionId = author.id
+      if (updated.authorEvidence?.harness === "opencode") updated.authorEvidence = { ...updated.authorEvidence, aoeSessionId: author.id }
       state.saveLane(updated)
       await stopOpenCodeServer(previous, captureRuntime)
     } catch (error) {
@@ -311,6 +343,7 @@ async function recreateMissingSessions({ aoe, state, lane, captureRuntime }) {
     try {
       const reviewer = await aoe.addSession(lane.worktreePath, lane.reviewerTool, `Review loop reviewer resume (${suffix})`, { ...options, group })
       updated.reviewerSessionId = reviewer.id
+      if (updated.reviewerEvidence?.harness === "opencode") updated.reviewerEvidence = { ...updated.reviewerEvidence, aoeSessionId: reviewer.id }
       state.saveLane(updated)
       await stopOpenCodeServer(previous, captureRuntime)
     } catch (error) {
@@ -331,7 +364,7 @@ async function removeFailedReplacement(aoe, worktreePath, tool, before) {
 async function replacementOptions(lane, role, captureRuntime) {
   const harness = lane[`${role}Harness`] ?? lane[`${role}Tool`]
   const evidenceKey = `${role}Evidence`
-  if (lane.investigationCapture !== "capture") return { extraArgs: recoveryModelArgs(lane, role) }
+  if (lane.investigationCapture !== "capture" && !(harness === "opencode" && lane[evidenceKey]?.harness === "opencode")) return { extraArgs: recoveryModelArgs(lane, role) }
   if (harness === "codex") {
     return { extraArgs: recoveryModelArgs(lane, role), command: captureLaunchCommand({ key: "codex" }, lane[evidenceKey]) }
   }

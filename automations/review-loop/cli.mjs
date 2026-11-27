@@ -54,6 +54,7 @@ async function main() {
       "max-rounds": { type: "string" },
       "review-budget": { type: "string" },
       "create-sessions": { type: "boolean", default: false },
+      "retry-compaction": { type: "boolean", default: false },
       dispatch: { type: "boolean", default: false },
       repo: { type: "string" },
       issue: { type: "string" },
@@ -433,7 +434,7 @@ async function resume({ values, state, diagnose = false }) {
     ? await realpath(values.worktree)
     : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
   if (diagnose) {
-    if (values.dispatch || values["create-sessions"]) throw new Error("lane diagnose is read-only; use lane resume for recovery")
+    if (values.dispatch || values["create-sessions"] || values["retry-compaction"]) throw new Error("lane diagnose is read-only; use lane resume for recovery")
     console.log(formatAnalysis(await analyzeLane({ aoe: new AoeClient(), state, worktreePath })))
     return
   }
@@ -445,6 +446,7 @@ async function resume({ values, state, diagnose = false }) {
     dispatch: true,
     unblock: true,
     createSessions: values["create-sessions"],
+    retryCompaction: values["retry-compaction"],
   })
   console.log(formatAnalysis(result.analysis))
   if (result.action) console.log(`dispatched: ${result.action.action} ${result.action.event.handoff.metadata.id}`)
@@ -509,7 +511,7 @@ function printUsage() {
   tars lane close (--worktree <path> | --issue <number>) [--force]
   tars lane set-max-rounds (--worktree <path> | --issue <number>) [--max-rounds <number> | --review-budget <number>] (at least one required) [--resume]
   tars lane recover --worktree <path> --role author|reviewer
-  tars lane resume (--worktree <path> | --issue <number>) [--dispatch] [--create-sessions]
+  tars lane resume (--worktree <path> | --issue <number>) [--dispatch] [--create-sessions] [--retry-compaction]
   tars lane diagnose (--worktree <path> | --issue <number>)
   tars lane evidence (--worktree <path> | --issue <number>) [--force]
   tars lane evidence overview --snapshot-id <id> [--cursor <cursor>]

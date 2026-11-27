@@ -153,7 +153,7 @@ TARS checks lane models again in that worktree before starting either agent
 the newly owned worktree and sessions. `lane start` refuses existing sessions;
 use `lane register`/`lane watch` to adopt existing work instead.
 
-For an OpenCode author with `planning: required`, TARS launches the `tars-plan` agent installed by `setup.mjs`. It can write only the durable `plans/` and `.agent-handoff/` artifacts. After the reviewer approves the plan, TARS sends `/compact` and switches the live session to OpenCode's `build` agent before sending implementation work.
+For an OpenCode author with `planning: required`, TARS launches the `tars-plan` agent installed by `setup.mjs` in a TARS-managed OpenCode session and records its native ID. It can write only the durable `plans/` and `.agent-handoff/` artifacts. After plan approval, TARS invokes the default `Ctrl+X`, `C` compaction shortcut and waits for a completed native compaction record before switching to `build` and sending implementation work. The shortcut must retain its default binding. TARS reads OpenCode's local SQLite session database, so the watcher must use the same data directory as OpenCode. The watcher continues processing other lanes while it waits. A missing, failed, ambiguous, or timed-out result needs inspection; after inspecting the session, `tars lane resume --worktree <path> --retry-compaction` starts a fresh attempt.
 
 For `planning: not_required`, TARS follows the original direct Build → code-review loop. The command prints the created worktree and both session IDs, then sends the appropriate opening issue prompt. It does not start another polling loop.
 

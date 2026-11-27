@@ -167,20 +167,24 @@ test("plan approval compacts then starts Build mode without approving the lane",
     `id: 53-plan-review-1-verdict\ntype: plan-review-verdict\ncreated_by: codex\nworkflow_id: 53\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 1\nresponds_to: 53-plan-review-1`,
   )
   await fixture.coordinator.processAll()
-  assert.deepEqual(fixture.aoe.sent.map((entry) => entry.sessionId), ["codex-1", "opencode-1"])
-  assert.equal(fixture.aoe.sent[1].message, "/compact")
+  assert.deepEqual(fixture.aoe.sent.map((entry) => entry.sessionId), ["codex-1"])
+  assert.deepEqual(fixture.aoe.compacted, ["opencode-1"])
   assert.equal(fixture.state.lane(fixture.worktree).phase, "compacting")
 
-  const compactingLane = fixture.state.lane(fixture.worktree)
-  fixture.state.saveLane({ ...compactingLane, transitionRequestedAt: new Date(Date.now() - 3_000).toISOString() })
+  await fixture.coordinator.processAll()
+  assert.deepEqual(fixture.aoe.compacted, ["opencode-1"])
+  assert.deepEqual(fixture.aoe.switched, [])
+  await fixture.coordinator.processAll()
+  assert.deepEqual(fixture.aoe.switched, [])
+  fixture.aoe.compactionStatus = "completed"
   await fixture.coordinator.processAll()
   assert.equal(fixture.state.lane(fixture.worktree).state, "implementing")
   assert.equal(fixture.state.lane(fixture.worktree).phase, "building")
   assert.deepEqual(fixture.aoe.switched, [{ sessionId: "opencode-1", agent: "build" }])
-  assert.doesNotMatch(fixture.aoe.sent[2].message, /^\/tars-build /)
-  assert.match(fixture.aoe.sent[2].message, /Continue the approved TARS plan/)
-  assert.match(fixture.aoe.sent[2].message, /round 2/)
-  assert.doesNotMatch(fixture.aoe.sent[2].message, /push the approved branch/i)
+  assert.doesNotMatch(fixture.aoe.sent[1].message, /^\/tars-build /)
+  assert.match(fixture.aoe.sent[1].message, /Continue the approved TARS plan/)
+  assert.match(fixture.aoe.sent[1].message, /round 2/)
+  assert.doesNotMatch(fixture.aoe.sent[1].message, /push the approved branch/i)
   fixture.state.close()
 })
 
@@ -192,8 +196,8 @@ test("a planned lane reviews each approved iteration before opening a PR", async
     `id: 53-plan-review-1-verdict\ntype: plan-review-verdict\ncreated_by: codex\nworkflow_id: 53\nround: 1\noutcome: approved\niteration_count: 2\nreview_budget: 2\nresponds_to: 53-plan-review-1`,
   )
   await fixture.coordinator.processAll()
-  const compactingLane = fixture.state.lane(fixture.worktree)
-  fixture.state.saveLane({ ...compactingLane, transitionRequestedAt: new Date(Date.now() - 3_000).toISOString() })
+  await fixture.coordinator.processAll()
+  fixture.aoe.compactionStatus = "completed"
   await fixture.coordinator.processAll()
   assert.match(fixture.aoe.sent.at(-1).message, /iteration 1 of 2/)
   await mkdir(join(fixture.worktree, ".agent-handoff", "archive"), { recursive: true })
@@ -240,6 +244,43 @@ test("a planned lane reviews each approved iteration before opening a PR", async
   assert.equal(fixture.state.lane(fixture.worktree).reviewBudget, 9)
   assert.equal(fixture.state.lane(fixture.worktree).reviewBudgetConsumed, 0)
   fixture.state.close()
+})
+
+test("an unconfirmed compaction delivery does not get retried or advance after a watcher restart", async () => {
+  const fixture = await laneFixture()
+  await writeWorkflowHandoff(
+    fixture.worktree,
+    "inbox/plan-verdict.md",
+    `id: plan-verdict\ntype: plan-review-verdict\ncreated_by: codex\nworkflow_id: 53\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 1`,
+  )
+  fixture.aoe.compactOpenCode = async () => { throw new Error("delivery uncertain") }
+  const failure = await fixture.coordinator.processAll()
+  assert.equal(failure[0].action, "compaction failed")
+  fixture.aoe.compactOpenCode = async () => { throw new Error("unexpected retry") }
+  assert.deepEqual(await fixture.coordinator.processAll(), [])
+  assert.equal(fixture.state.lane(fixture.worktree).phase, "compacting")
+  assert.deepEqual(fixture.aoe.switched, [])
+  assert.deepEqual(fixture.aoe.sent, [])
+  fixture.state.close()
+})
+
+test("failed and timed-out compactions stay visible and never start implementation", async () => {
+  for (const cause of ["failed", "timeout", "replacement"]) {
+    const fixture = await laneFixture()
+    await writeWorkflowHandoff(fixture.worktree, "inbox/plan-verdict.md", `id: plan-verdict\ntype: plan-review-verdict\ncreated_by: codex\nworkflow_id: 53\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 1`)
+    await fixture.coordinator.processAll()
+    await fixture.coordinator.processAll()
+    const lane = fixture.state.lane(fixture.worktree)
+    if (cause === "failed") fixture.aoe.compactionStatus = "failed"
+    if (cause === "timeout") fixture.state.saveLane({ ...lane, transitionCompaction: { ...lane.transitionCompaction, startedAt: Date.now() - 400_000 } })
+    if (cause === "replacement") fixture.state.saveLane({ ...lane, authorSessionId: "replacement" })
+    const result = await fixture.coordinator.processAll()
+    assert.equal(result[0].action, "compaction failed")
+    assert.equal(fixture.state.lane(fixture.worktree).transitionCompaction.status, "failed")
+    assert.deepEqual(fixture.aoe.switched, [])
+    assert.deepEqual(fixture.aoe.sent, [])
+    fixture.state.close()
+  }
 })
 
 test("derives the review budget from the approved verdict on the non-OpenCode approval path", async () => {
@@ -535,9 +576,13 @@ async function laneFixture({ maxRounds = 5, authorHarness = "opencode", reviewer
     maxRounds,
     planning: "required",
     phase: "planning",
+    authorEvidence: { harness: "opencode", nativeSessionId: "ses_native", aoeSessionId: "opencode-1" },
   })
   const aoe = new FakeAoe()
-  return { worktree, state, aoe, coordinator: new ReviewLoopCoordinator({ aoe, state, validateCommit: async () => [] }) }
+  const compactionEvidence = {
+    readOpenCodeCompactions: () => aoe.compacted.length ? [{ id: "compact-1", status: aoe.compactionStatus }] : [],
+  }
+  return { worktree, state, aoe, coordinator: new ReviewLoopCoordinator({ aoe, state, validateCommit: async () => [], compactionEvidence }) }
 }
 
 async function writeWorkflowHandoff(worktree, relativePath, frontmatter) {
@@ -548,6 +593,8 @@ class FakeAoe {
   constructor() {
     this.sent = []
     this.switched = []
+    this.compacted = []
+    this.compactionStatus = "pending"
   }
 
   async runningSessions() {
@@ -560,6 +607,11 @@ class FakeAoe {
   async send(sessionId, message) {
     this.sent.push({ sessionId, message })
   }
+
+  async compactOpenCode(sessionId) {
+    this.compacted.push(sessionId)
+  }
+
 
   async switchAgent(sessionId, agent) {
     this.switched.push({ sessionId, agent })

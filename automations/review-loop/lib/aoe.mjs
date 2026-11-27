@@ -61,20 +61,33 @@ export class AoeClient {
     throw new Error(`OpenCode session ${sessionId} did not switch to the ${agent} agent (current: ${agentLabelFromCapture(capture.content) ?? "unknown"}).`)
   }
 
-  async sendKey(sessionId, key) {
+  async compactOpenCode(sessionId) {
+    await this.sendKey(sessionId, "C-x", "c")
+  }
+
+  async sendKey(sessionId, ...keys) {
+    const paneId = await this.openCodePane(sessionId)
+    await execFileAsync(this.tmuxCommand, ["send-keys", "-t", paneId, ...keys])
+  }
+
+  async openCodePane(sessionId) {
     const { stdout } = await execFileAsync(this.tmuxCommand, [
       "list-panes",
       "-a",
       "-F",
-      "#{session_name}\t#{window_index}.#{pane_index}\t#{pane_current_command}",
+      "#{session_name}\t#{pane_id}",
     ])
     const suffix = `_${sessionId.slice(0, 8)}`
-    const pane = stdout
+    const panes = stdout
       .split("\n")
       .map((line) => line.split("\t"))
-      .find(([sessionName, , command]) => sessionName?.endsWith(suffix) && command === "opencode")
-    if (!pane) throw new Error(`Could not find the OpenCode tmux pane for AoE session ${sessionId}.`)
-    await execFileAsync(this.tmuxCommand, ["send-keys", "-t", `${pane[0]}:${pane[1]}`, key])
+      .filter(([sessionName, paneId]) => sessionName?.endsWith(suffix) && /^%\d+$/.test(paneId ?? ""))
+    // AoE can keep a shell wrapper as pane_current_command while OpenCode is
+    // its foreground child. Never guess when the AoE session has multiple panes.
+    if (panes.length !== 1) throw new Error(`Expected one tmux pane for AoE session ${sessionId}; found ${panes.length}.`)
+    const capture = await this.captureSession(sessionId)
+    if (!agentLabelFromCapture(capture.content)) throw new Error(`Could not verify the OpenCode agent in AoE session ${sessionId}.`)
+    return panes[0][1]
   }
 
   async removeSession(sessionId, { deleteWorktree = false, deleteBranch = false, force = false, purge = false } = {}) {
@@ -197,7 +210,7 @@ function codexModelChanges(content = "") {
 }
 
 export function agentLabelFromCapture(content = "") {
-  const matches = [...content.matchAll(/(?:^|\n)\s*([A-Za-z][A-Za-z0-9-]*)\s+·\s+/g)]
+  const matches = [...content.matchAll(/(?:^|\n)[ \t]*(?:┃[ \t]*)?([A-Za-z][A-Za-z0-9-]*)\s+·\s+/g)]
   const label = matches.at(-1)?.[1]
   return label?.toLowerCase().replaceAll(" ", "-")
 }
