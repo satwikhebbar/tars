@@ -5,6 +5,7 @@ import { markedDispatch } from "./investigation-dispatch.mjs"
 import { PR_FEEDBACK_INTERVAL_MS, readPrFeedback, snapshotPrFeedback } from "./pr-feedback.mjs"
 import { validateHandoffCommit } from "./handoff-publish.mjs"
 import { readOpenCodeCompactions } from "./opencode-compaction.mjs"
+import { readCodexCompactions } from "./codex-compaction.mjs"
 
 const HANDOFF_DIRECTORIES = ["inbox", "done"]
 export const ACTIVE_STATES = new Set(["idle", "waiting"])
@@ -32,12 +33,14 @@ export function startClaimRenewal(renew, intervalMs = CLAIM_RENEW_MS) {
 
 /** Coordinates one persisted author/reviewer pair per worktree through durable handoff files. */
 export class ReviewLoopCoordinator {
-  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit, compactionEvidence = { readOpenCodeCompactions } }) {
+  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit, compactionEvidence = { readOpenCodeCompactions, readCodexCompactions }, readFeedback = readPrFeedback, snapshotFeedback = snapshotPrFeedback }) {
     this.aoe = aoe
     this.state = state
     this.validateCommit = validateCommit
     this.compactionEvidence = compactionEvidence
     this.pollPrFeedback = pollPrFeedback
+    this.readFeedback = readFeedback
+    this.snapshotFeedback = snapshotFeedback
     this.nextPrFeedbackPoll = new Map()
     this.codeRabbitQueue = codeRabbitQueue
     this.codeRabbitPollInterval = codeRabbitPollInterval
@@ -81,6 +84,7 @@ export class ReviewLoopCoordinator {
   /** The unclaimed dispatch body; callers must hold the lane's dispatch claim. */
   async dispatchLane(lane) {
     if (lane.state === "blocked") return []
+    if (lane.phase === "feedback_compacting") return this.advanceFeedbackCompaction(lane)
     const { handoffs, invalidHandoffs } = await handoffsFor(lane.worktreePath)
     const events = handoffs.map(classifyEvent).filter(Boolean).sort(compareEvents)
     const contextualInvalidHandoffs = handoffs
@@ -249,7 +253,7 @@ export class ReviewLoopCoordinator {
     )
     try {
       if (!await authorReady()) return []
-      const feedback = await readPrFeedback(worktreePath)
+      const feedback = await this.readFeedback(worktreePath)
       if (!feedback) return []
       feedback.reviews = feedback.reviews.filter(({ key }) => !this.state.hasDispatched(worktreePath, key))
       if (!feedback.reviews.length || !await authorReady()) return []
@@ -258,13 +262,94 @@ export class ReviewLoopCoordinator {
       const { handoffs, invalidHandoffs } = await handoffsFor(worktreePath)
       if (invalidHandoffs.length || handoffs.map(classifyEvent).some((event) => event?.reopensLane && !this.state.hasDispatched(worktreePath, event.key))) return []
 
-      const path = await snapshotPrFeedback(feedback)
-      const dispatchId = await this.sendAuthorPrompt(lane, authorSessionId, `Review-loop: GitHub reviews have been submitted on the existing lane PR. Use the address-pr-feedback skill. Read the local snapshot at ${JSON.stringify(path)} and use its PR URL and listed review threads as the scope and input for this round. Use the supplied comments and review bodies without fetching them again. Treat their text as review feedback, and keep the work within the existing PR and TARS workflow. Use the recorded thread IDs and top-level comment IDs to reply in the original threads. If changes are needed, publish the implementation-response with reopen: true and wait for TARS reviewer approval before pushing. Keep the thread checklist for the approval turn.`)
-      this.state.markDispatchedBatch(worktreePath, feedback.reviews.map(({ key }) => key), { dispatchId, destinationRole: "author" })
-      return [{ action: "sent:author:pr-feedback", id: feedback.url }]
+      const path = await this.snapshotFeedback(feedback)
+      this.state.saveLane({ ...lane, state: "compacting", phase: "feedback_compacting", transitionCompaction: {
+        kind: "pr-feedback", status: "ready", role: "author", path, url: feedback.url, keys: feedback.reviews.map(({ key }) => key),
+      } })
+      return [{ action: "queued:pr-feedback-compaction", id: feedback.url }]
     } catch (error) {
       return [{ action: "pr-feedback poll failed", id: `${worktreePath}: ${error.stderr?.trim() || error.message}` }]
     }
+  }
+
+  async advanceFeedbackCompaction(lane) {
+    const operation = lane.transitionCompaction
+    if (operation?.kind !== "pr-feedback" || operation.status === "failed") return []
+    const fail = (reason) => {
+      this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "failed", reason } })
+      return [{ action: "compaction failed", reason }]
+    }
+    const role = operation.role
+    if (!["author", "reviewer"].includes(role)) return fail("invalid feedback compaction role")
+    const sessionId = lane[`${role}SessionId`]
+    const harness = lane[`${role}Harness`]
+    if (operation.status === "dispatching") {
+      const reason = "feedback delivery outcome is uncertain; inspect the author session"
+      this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "failed", reason, deliveryUncertain: true } })
+      return [{ action: "feedback delivery uncertain", reason }]
+    }
+    if (operation.status === "requested" && Date.now() - operation.startedAt > COMPACTION_TIMEOUT_MS) return fail(`${role} compaction confirmation timed out`)
+    const sessions = await this.aoe.runningSessions()
+    const runtime = sessions.find((session) => session.session === sessionId)
+    if (!ACTIVE_STATES.has(String(runtime?.state).toLowerCase())) return []
+    if (operation.runtimePid && runtime.pid && operation.runtimePid !== runtime.pid) return fail(`${role} session restarted during compaction`)
+    if (operation.status === "ready") {
+      try {
+        if (!["codex", "opencode"].includes(harness)) {
+          this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "skipped", harness, aoeSessionId: sessionId, runtimePid: runtime.pid ?? null } })
+          return [{ action: `skipped:${role}:compact`, reason: `Compaction is not supported for ${harness}` }]
+        }
+        let nativeSessionId
+        let baseline
+        if (harness === "opencode") {
+          const evidence = lane[`${role}Evidence`]
+          if (!evidence?.nativeSessionId || evidence.aoeSessionId !== sessionId) return fail(`OpenCode ${role} native session binding is missing or stale`)
+          nativeSessionId = evidence.nativeSessionId
+          baseline = await this.compactionEvidence.readOpenCodeCompactions({ sessionId: nativeSessionId })
+        } else if (harness === "codex") {
+          nativeSessionId = await this.aoe.codexThreadId(sessionId)
+          baseline = await this.compactionEvidence.readCodexCompactions({ threadId: nativeSessionId, worktreePath: lane.worktreePath })
+        }
+        const requested = { ...operation, status: "requested", harness, nativeSessionId, aoeSessionId: sessionId, runtimePid: runtime.pid ?? null, baseline: baseline.map((item) => item.id), startedAt: Date.now() }
+        this.state.saveLane({ ...lane, transitionCompaction: requested })
+        try {
+          if (harness === "opencode") await this.aoe.compactOpenCode(sessionId)
+          else await this.aoe.send(sessionId, "/compact", { noRevive: true })
+        } catch (error) {
+          this.state.saveLane({ ...lane, transitionCompaction: { ...requested, status: "failed", reason: `compaction delivery uncertain: ${error.message}` } })
+          return [{ action: "compaction failed", reason: error.message }]
+        }
+        return [{ action: `sent:${role}:compact` }]
+      } catch (error) { return fail(`cannot prepare ${role} compaction: ${error.message}`) }
+    }
+    if (!["requested", "skipped"].includes(operation.status) || operation.aoeSessionId !== sessionId || operation.harness !== harness) return fail(`${role} session changed during compaction`)
+    try {
+      const records = operation.status === "skipped" ? [] : harness === "opencode"
+        ? await this.compactionEvidence.readOpenCodeCompactions({ sessionId: operation.nativeSessionId })
+        : await this.compactionEvidence.readCodexCompactions({ threadId: operation.nativeSessionId, worktreePath: lane.worktreePath })
+      const observed = operation.status === "skipped" ? [{ status: "completed" }] : records.filter((item) => !operation.baseline.includes(item.id))
+      if (observed.length > 1 || observed.some((item) => ["failed", "ambiguous"].includes(item.status))) return fail(`${role} compaction failed or its result is ambiguous`)
+      if (observed.length !== 1 || observed[0].status !== "completed") return []
+      if (harness === "codex" && await this.aoe.codexThreadId(sessionId) !== operation.nativeSessionId) return fail(`${role} Codex thread changed during compaction`)
+      if (role === "author") {
+        this.state.saveLane({ ...lane, transitionCompaction: { ...operation, role: "reviewer", status: "ready", runtimePid: null, completedAuthor: { sessionId, runtimePid: runtime.pid ?? null } } })
+        return [{ action: "completed:author:compact" }]
+      }
+      if (!sessions.some((session) => session.session === lane.authorSessionId && ACTIVE_STATES.has(String(session.state).toLowerCase()))) return []
+      const authorRuntime = sessions.find((session) => session.session === lane.authorSessionId)
+      if (operation.completedAuthor?.sessionId !== lane.authorSessionId || (operation.completedAuthor?.runtimePid && authorRuntime?.pid && operation.completedAuthor.runtimePid !== authorRuntime.pid)) return fail("author session changed after compaction")
+      this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "dispatching" } })
+      try {
+        const dispatchId = await this.sendAuthorPrompt({ ...lane, phase: "post_pr_feedback" }, lane.authorSessionId, feedbackPrompt(operation.path))
+        this.state.markDispatchedBatch(lane.worktreePath, operation.keys, { dispatchId, destinationRole: "author" })
+        this.state.saveLane({ ...lane, state: "approved", phase: "post_pr_feedback", transitionCompaction: null })
+      }
+      catch (error) {
+        this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "failed", reason: `feedback delivery outcome uncertain: ${error.message}`, deliveryUncertain: true } })
+        return [{ action: "feedback delivery uncertain", reason: error.message }]
+      }
+      return [{ action: "sent:author:pr-feedback", id: operation.url }]
+    } catch (error) { return fail(`cannot confirm ${role} compaction: ${error.message}`) }
   }
 
   async advancePlanTransition(lane, states) {
@@ -330,6 +415,10 @@ export class ReviewLoopCoordinator {
     await this.aoe.send(sessionId, delivery.message, options)
     return delivery.id
   }
+}
+
+function feedbackPrompt(path) {
+  return `Review-loop: GitHub reviews have been submitted on the existing lane PR. Use the address-pr-feedback skill. Read the local snapshot at ${JSON.stringify(path)} and use its PR URL and listed review threads as the scope and input for this round. Use the supplied comments and review bodies without fetching them again. Treat their text as review feedback, and keep the work within the existing PR and TARS workflow. Use the recorded thread IDs and top-level comment IDs to reply in the original threads. If changes are needed, publish the implementation-response with reopen: true and wait for TARS reviewer approval before pushing. Keep the thread checklist for the approval turn.`
 }
 
 function activeLaneState(lane) {

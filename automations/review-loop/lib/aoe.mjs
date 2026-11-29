@@ -65,6 +65,19 @@ export class AoeClient {
     await this.sendKey(sessionId, "C-x", "c")
   }
 
+  async codexThreadId(sessionId, { attempts = 20, pollIntervalMs = 250 } = {}) {
+    const before = (await this.captureSession(sessionId, 200)).content ?? ""
+    await this.send(sessionId, "/status", { noRevive: true })
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      await delay(pollIntervalMs)
+      const after = (await this.captureSession(sessionId, 200)).content ?? ""
+      const command = after.lastIndexOf("\n/status")
+      const current = command < 0 ? [] : codexStatusIds(after.slice(command))
+      if (after !== before && current.length === 1) return current[0]
+    }
+    throw new Error(`Codex session ${sessionId} did not display a fresh, unambiguous /status session ID.`)
+  }
+
   async sendKey(sessionId, ...keys) {
     const paneId = await this.openCodePane(sessionId)
     await execFileAsync(this.tmuxCommand, ["send-keys", "-t", paneId, ...keys])
@@ -183,13 +196,13 @@ export class AoeClient {
     await execFileAsync(this.command, ["session", "restore", sessionId])
   }
 
-  async captureSession(sessionId) {
+  async captureSession(sessionId, lines = 20) {
     const { stdout } = await execFileAsync(this.command, [
       "session",
       "capture",
       sessionId,
       "--lines",
-      "20",
+      String(lines),
       "--strip-ansi",
       "--json",
     ])
@@ -203,6 +216,10 @@ export class AoeClient {
       throw new Error(`Expected one newly-created ${tool} AoE session; found ${created.length}.`)
     return created[0]
   }
+}
+
+export function codexStatusIds(content = "") {
+  return [...content.matchAll(/^\s*Session:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*$/gim)].map((match) => match[1])
 }
 
 function codexModelChanges(content = "") {

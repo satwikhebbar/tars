@@ -119,6 +119,18 @@ test("waits for a fresh Codex model confirmation in the requested session", asyn
   await assert.rejects(client.switchModel("author", "gpt-6-luna", { attempts: 1, pollIntervalMs: 0 }), /did not confirm/)
 })
 
+test("reads only a fresh Codex status session ID", async () => {
+  const client = new AoeClient()
+  const prior = "Session: 01a21bee-b5da-7ac1-a736-ab3ac2c7ff3b"
+  const next = "Session: 01a21bee-b5da-7ac1-a736-ab3ac2c7ff3c"
+  const captures = [prior, prior, `${prior}\n/status\n${next}`]
+  client.captureSession = async () => ({ content: captures.shift() })
+  client.send = async (...args) => assert.deepEqual(args, ["reviewer", "/status", { noRevive: true }])
+  assert.equal(await client.codexThreadId("reviewer", { attempts: 2, pollIntervalMs: 0 }), "01a21bee-b5da-7ac1-a736-ab3ac2c7ff3c")
+  client.captureSession = async () => ({ content: prior })
+  await assert.rejects(client.codexThreadId("reviewer", { attempts: 1, pollIntervalMs: 0 }), /fresh/)
+})
+
 test("cycles the live OpenCode session until the requested primary agent is visible", async () => {
   const client = new SwitchAoe(["Tars-Plan · model", "Build · model"])
   await client.switchAgent("session-1", "build", { pollIntervalMs: 0 })

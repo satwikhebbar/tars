@@ -553,6 +553,279 @@ test("a lane blocks instead of dispatching beyond its round limit", async () => 
   fixture.state.close()
 })
 
+test("PR feedback waits for both roles' confirmed compactions before delivery", async () => {
+  const fixture = await laneFixture()
+  const lane = fixture.state.lane(fixture.worktree)
+  fixture.state.saveLane({ ...lane, state: "approved", phase: "building" })
+  fixture.coordinator.pollPrFeedback = true
+  fixture.coordinator.readFeedback = async () => ({ url: "https://example.test/pr/1", reviews: [{ key: "review-1" }] })
+  fixture.coordinator.snapshotFeedback = async () => "/tmp/feedback.json"
+  assert.equal((await fixture.coordinator.processAll())[0].action, "queued:pr-feedback-compaction")
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:author:compact")
+  assert.deepEqual(await fixture.coordinator.processAll(), [])
+  fixture.aoe.compactionStatus = "completed"
+  assert.equal((await fixture.coordinator.processAll())[0].action, "completed:author:compact")
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:reviewer:compact")
+  assert.equal(fixture.aoe.sent[0].message, "/compact")
+  assert.deepEqual(await fixture.coordinator.processAll(), [])
+  fixture.aoe.codexCompactionStatus = "completed"
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:author:pr-feedback")
+  assert.match(fixture.aoe.sent[1].message, /feedback.json/)
+  assert.equal(fixture.state.hasDispatched(fixture.worktree, "review-1"), true)
+  assert.equal(fixture.state.lane(fixture.worktree).state, "approved")
+  fixture.state.close()
+})
+
+test("failed feedback compaction stays blocked across watcher restart", async () => {
+  const fixture = await laneFixture()
+  fixture.state.saveLane({ ...fixture.state.lane(fixture.worktree), state: "compacting", phase: "feedback_compacting", transitionCompaction: {
+    kind: "pr-feedback", status: "ready", role: "author", path: "/tmp/feedback.json", keys: ["review-1"],
+  } })
+  await fixture.coordinator.processAll()
+  fixture.aoe.compactionStatus = "failed"
+  assert.equal((await fixture.coordinator.processAll())[0].action, "compaction failed")
+  const restarted = new ReviewLoopCoordinator({ aoe: fixture.aoe, state: fixture.state, compactionEvidence: fixture.coordinator.compactionEvidence })
+  assert.deepEqual(await restarted.processAll(), [])
+  assert.equal(fixture.aoe.sent.length, 0)
+  assert.equal(fixture.state.hasDispatched(fixture.worktree, "review-1"), false)
+  fixture.state.close()
+})
+
+test("feedback compaction also supports a Codex author and OpenCode reviewer", async () => {
+  const fixture = await laneFixture({ authorHarness: "codex", reviewerHarness: "opencode" })
+  fixture.state.saveLane({ ...fixture.state.lane(fixture.worktree), state: "compacting", phase: "feedback_compacting",
+    reviewerEvidence: { harness: "opencode", nativeSessionId: "ses_reviewer", aoeSessionId: "codex-1" },
+    transitionCompaction: { kind: "pr-feedback", status: "ready", role: "author", path: "/tmp/feedback.json", keys: ["review-2"] },
+  })
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:author:compact")
+  fixture.aoe.codexCompactionStatus = "completed"
+  assert.equal((await fixture.coordinator.processAll())[0].action, "completed:author:compact")
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:reviewer:compact")
+  fixture.aoe.compactionStatus = "completed"
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:author:pr-feedback")
+  assert.equal(fixture.state.hasDispatched(fixture.worktree, "review-2"), true)
+  fixture.state.close()
+})
+
+test("unsupported harness roles are skipped without blocking feedback", async () => {
+  const fixture = await laneFixture({ reviewerHarness: "claude" })
+  fixture.state.saveLane({ ...fixture.state.lane(fixture.worktree), state: "compacting", phase: "feedback_compacting", transitionCompaction: {
+    kind: "pr-feedback", status: "ready", role: "author", path: "/tmp/feedback.json", keys: ["review-3"],
+  } })
+  await fixture.coordinator.processAll()
+  fixture.aoe.compactionStatus = "completed"
+  await fixture.coordinator.processAll()
+  assert.equal((await fixture.coordinator.processAll())[0].action, "skipped:reviewer:compact")
+  assert.equal((await fixture.coordinator.processAll())[0].action, "sent:author:pr-feedback")
+  fixture.state.close()
+})
+
+test("a restart at either compaction boundary resumes without another command", async () => {
+  const f = await laneFixture()
+  queueFeedback(f)
+  await f.coordinator.processAll()
+  const restart = () => new ReviewLoopCoordinator({ aoe: f.aoe, state: f.state, compactionEvidence: f.coordinator.compactionEvidence })
+  let watcher = restart()
+  assert.deepEqual(await watcher.processAll(), [])
+  assert.equal(f.aoe.compacted.length, 1)
+  f.aoe.compactionStatus = "completed"
+  await watcher.processAll()
+  await watcher.processAll()
+  watcher = restart()
+  assert.deepEqual(await watcher.processAll(), [])
+  assert.equal(f.aoe.sent.filter(({ message }) => message === "/compact").length, 1)
+  f.aoe.codexCompactionStatus = "completed"
+  assert.equal((await watcher.processAll())[0].action, "sent:author:pr-feedback")
+  assert.deepEqual(await restart().processAll(), [])
+  assert.equal(f.aoe.sent.filter(({ message }) => message.includes("feedback.json")).length, 1)
+  f.state.close()
+})
+
+test("an interrupted feedback delivery is held as uncertain across restarts", async () => {
+  const f = await laneFixture()
+  queueFeedback(f)
+  const lane = f.state.lane(f.worktree)
+  f.state.saveLane({ ...lane, transitionCompaction: { ...lane.transitionCompaction, status: "dispatching", role: "reviewer" } })
+  assert.equal((await f.coordinator.processAll())[0].action, "feedback delivery uncertain")
+  assert.equal(f.state.lane(f.worktree).transitionCompaction.deliveryUncertain, true)
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  assert.equal(f.aoe.sent.length, 0)
+  f.state.close()
+})
+
+test("uncertain compaction delivery is not sent again by a restarted watcher", async () => {
+  const f = await laneFixture()
+  queueFeedback(f)
+  f.aoe.compactOpenCode = async () => { throw new Error("delivery failed") }
+  assert.equal((await f.coordinator.processAll())[0].action, "compaction failed")
+  f.aoe.compactOpenCode = async () => { throw new Error("unexpected retry") }
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  assert.match(f.state.lane(f.worktree).transitionCompaction.reason, /delivery uncertain/)
+  f.state.close()
+})
+
+test("a crash after recording a compaction request never resends it", async () => {
+  const f = await laneFixture()
+  queueFeedback(f)
+  const lane = f.state.lane(f.worktree)
+  f.state.saveLane({ ...lane, transitionCompaction: { ...lane.transitionCompaction, status: "requested", harness: "opencode", aoeSessionId: "opencode-1", nativeSessionId: "ses_native", baseline: [], startedAt: Date.now() } })
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  assert.equal(f.aoe.compacted.length, 0)
+  f.state.close()
+})
+
+for (const failure of ["send", "journal"]) {
+  test(`uncertain feedback ${failure} is not retried after watcher restart`, async () => {
+    const f = await laneFixture()
+    queueFeedback(f)
+    await f.coordinator.processAll()
+    f.aoe.compactionStatus = "completed"
+    await f.coordinator.processAll()
+    await f.coordinator.processAll()
+    f.aoe.codexCompactionStatus = "completed"
+    if (failure === "send") {
+      const send = f.aoe.send.bind(f.aoe)
+      f.aoe.send = async (id, message) => { await send(id, message); if (message.includes("feedback.json")) throw new Error("outcome unknown") }
+    } else f.state.markDispatchedBatch = () => { throw new Error("journal unavailable") }
+    assert.equal((await f.coordinator.processAll())[0].action, "feedback delivery uncertain")
+    assert.equal(f.state.lane(f.worktree).transitionCompaction.deliveryUncertain, true)
+    const watcher = new ReviewLoopCoordinator({ aoe: f.aoe, state: f.state, compactionEvidence: f.coordinator.compactionEvidence })
+    assert.deepEqual(await watcher.processAll(), [])
+    assert.equal(f.aoe.sent.filter(({ message }) => message.includes("feedback.json")).length, 1)
+    f.state.close()
+  })
+}
+
+test("feedback compaction rejects failed, ambiguous, and timed-out native results", async () => {
+  for (const outcome of ["failed", "ambiguous", "multiple", "timeout", "unavailable"]) {
+    const f = await laneFixture()
+    queueFeedback(f)
+    await f.coordinator.processAll()
+    if (outcome === "timeout") {
+      const lane = f.state.lane(f.worktree)
+      f.state.saveLane({ ...lane, transitionCompaction: { ...lane.transitionCompaction, startedAt: Date.now() - 301_000 } })
+    } else if (outcome === "unavailable") {
+      f.coordinator.compactionEvidence.readOpenCodeCompactions = () => { throw new Error("database unavailable") }
+    } else if (outcome === "multiple") {
+      f.coordinator.compactionEvidence.readOpenCodeCompactions = () => [{ id: "a", status: "completed" }, { id: "b", status: "completed" }]
+    } else f.aoe.compactionStatus = outcome
+    assert.equal((await f.coordinator.processAll())[0].action, "compaction failed", outcome)
+    assert.equal(f.aoe.sent.length, 0, outcome)
+    f.state.close()
+  }
+})
+
+test("feedback compaction rejects a changed session, runtime, or native thread", async () => {
+  for (const change of ["session", "runtime", "thread"]) {
+    const f = await laneFixture({ authorHarness: change === "thread" ? "codex" : "opencode" })
+    f.aoe.runningSessions = async () => [{ session: "opencode-1", state: "idle", pid: f.aoe.pid ?? 1 }, { session: "codex-1", state: "idle", pid: 2 }, { session: "replacement", state: "idle", pid: 3 }]
+    queueFeedback(f)
+    await f.coordinator.processAll()
+    if (change === "session") f.state.saveLane({ ...f.state.lane(f.worktree), authorSessionId: "replacement" })
+    if (change === "runtime") f.aoe.pid = 99
+    if (change === "thread") { f.aoe.codexCompactionStatus = "completed"; f.aoe.codexThreadId = async () => "different-thread" }
+    assert.equal((await f.coordinator.processAll())[0].action, "compaction failed", change)
+    assert.equal(f.aoe.sent.filter(({ message }) => message.includes("feedback.json")).length, 0)
+    f.state.close()
+  }
+})
+
+test("author restart after compaction prevents feedback delivery", async () => {
+  const f = await laneFixture()
+  f.aoe.runningSessions = async () => [{ session: "opencode-1", state: "idle", pid: f.aoe.pid ?? 1 }, { session: "codex-1", state: "idle", pid: 2 }]
+  queueFeedback(f)
+  await f.coordinator.processAll()
+  f.aoe.compactionStatus = "completed"
+  await f.coordinator.processAll()
+  await f.coordinator.processAll()
+  f.aoe.codexCompactionStatus = "completed"
+  f.aoe.pid = 3
+  assert.equal((await f.coordinator.processAll())[0].action, "compaction failed")
+  assert.equal(f.aoe.sent.filter(({ message }) => message.includes("feedback.json")).length, 0)
+  f.state.close()
+})
+
+test("reviewer restart or replacement during compaction prevents feedback delivery", async () => {
+  for (const change of ["session", "runtime"]) {
+    const f = await laneFixture()
+    f.aoe.runningSessions = async () => [{ session: "opencode-1", state: "idle", pid: 1 }, { session: "codex-1", state: "idle", pid: f.aoe.pid ?? 2 }, { session: "replacement", state: "idle", pid: 3 }]
+    queueFeedback(f)
+    await f.coordinator.processAll()
+    f.aoe.compactionStatus = "completed"
+    await f.coordinator.processAll()
+    await f.coordinator.processAll()
+    if (change === "session") f.state.saveLane({ ...f.state.lane(f.worktree), reviewerSessionId: "replacement" })
+    else f.aoe.pid = 7
+    f.aoe.codexCompactionStatus = "completed"
+    assert.equal((await f.coordinator.processAll())[0].action, "compaction failed", change)
+    assert.equal(f.aoe.sent.filter(({ message }) => message.includes("feedback.json")).length, 0)
+    f.state.close()
+  }
+})
+
+test("new feedback arriving during compaction is delivered in a later batch once", async () => {
+  const f = await laneFixture()
+  f.state.saveLane({ ...f.state.lane(f.worktree), state: "approved", phase: "building" })
+  f.coordinator.pollPrFeedback = true
+  let reviews = [{ key: "review-1" }, { key: "review-2" }]
+  const snapshots = []
+  f.coordinator.readFeedback = async () => ({ url: "https://example.test/pr", reviews: [...reviews] })
+  f.coordinator.snapshotFeedback = async (feedback) => { snapshots.push(feedback.reviews.map(({ key }) => key)); return "/tmp/feedback.json" }
+  await f.coordinator.processAll()
+  reviews = [...reviews, { key: "review-3" }]
+  await f.coordinator.processAll()
+  f.aoe.compactionStatus = "completed"
+  await f.coordinator.processAll()
+  await f.coordinator.processAll()
+  f.aoe.codexCompactionStatus = "completed"
+  await f.coordinator.processAll()
+  f.coordinator.nextPrFeedbackPoll.clear()
+  assert.equal((await f.coordinator.processAll())[0].action, "queued:pr-feedback-compaction")
+  assert.deepEqual(snapshots, [["review-1", "review-2"], ["review-3"]])
+  f.state.close()
+})
+
+test("a manual reopen published during feedback polling prevents automatic dispatch", async () => {
+  const f = await laneFixture()
+  f.state.saveLane({ ...f.state.lane(f.worktree), state: "approved", phase: "building" })
+  f.coordinator.pollPrFeedback = true
+  f.coordinator.readFeedback = async () => {
+    await writeWorkflowHandoff(f.worktree, "inbox/manual.md", "id: manual\ntype: implementation-response\nworkflow_id: fix\nround: 1\niteration: 1\nreopen: true\nhead_commit: abc123")
+    return { url: "https://example.test/pr", reviews: [{ key: "review-1" }] }
+  }
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  assert.equal(f.state.lane(f.worktree).state, "approved")
+  assert.equal(f.aoe.sent.length, 0)
+  f.state.close()
+})
+
+for (const harness of ["codex", "opencode"]) {
+  test(`both roles can compact distinct ${harness} sessions`, async () => {
+    const f = await laneFixture({ authorHarness: harness, reviewerHarness: harness })
+    const threadIds = { "opencode-1": "thread-author", "codex-1": "thread-reviewer" }
+    f.aoe.codexThreadId = async (id) => threadIds[id]
+    f.state.saveLane({ ...f.state.lane(f.worktree), reviewerEvidence: { harness: "opencode", nativeSessionId: "ses_review", aoeSessionId: "codex-1" } })
+    const completed = new Set()
+    f.coordinator.compactionEvidence.readCodexCompactions = ({ threadId }) => completed.has(threadId) ? [{ id: `compact-${threadId}`, status: "completed" }] : []
+    f.coordinator.compactionEvidence.readOpenCodeCompactions = ({ sessionId }) => completed.has(sessionId) ? [{ id: `compact-${sessionId}`, status: "completed" }] : []
+    queueFeedback(f)
+    assert.equal((await f.coordinator.processAll())[0].action, "sent:author:compact")
+    completed.add(harness === "codex" ? "thread-author" : "ses_native")
+    assert.equal((await f.coordinator.processAll())[0].action, "completed:author:compact")
+    assert.equal((await f.coordinator.processAll())[0].action, "sent:reviewer:compact")
+    completed.add(harness === "codex" ? "thread-reviewer" : "ses_review")
+    assert.equal((await f.coordinator.processAll())[0].action, "sent:author:pr-feedback")
+    assert.equal(f.state.hasDispatched(f.worktree, "review-1"), true)
+    f.state.close()
+  })
+}
+
+function queueFeedback(f) {
+  f.state.saveLane({ ...f.state.lane(f.worktree), state: "compacting", phase: "feedback_compacting", transitionCompaction: {
+    kind: "pr-feedback", status: "ready", role: "author", path: "/tmp/feedback.json", keys: ["review-1"],
+  } })
+}
+
 async function laneFixture({ maxRounds = 5, authorHarness = "opencode", reviewerHarness = "codex", investigationCapture = "off" } = {}) {
   const worktree = await mkdtemp(join(tmpdir(), "agent-review-loop-"))
   await Promise.all([
@@ -581,6 +854,7 @@ async function laneFixture({ maxRounds = 5, authorHarness = "opencode", reviewer
   const aoe = new FakeAoe()
   const compactionEvidence = {
     readOpenCodeCompactions: () => aoe.compacted.length ? [{ id: "compact-1", status: aoe.compactionStatus }] : [],
+    readCodexCompactions: () => aoe.codexCompactionStatus ? [{ id: "codex-compact-1", status: aoe.codexCompactionStatus }] : [],
   }
   return { worktree, state, aoe, coordinator: new ReviewLoopCoordinator({ aoe, state, validateCommit: async () => [], compactionEvidence }) }
 }
@@ -611,6 +885,8 @@ class FakeAoe {
   async compactOpenCode(sessionId) {
     this.compacted.push(sessionId)
   }
+
+  async codexThreadId() { return "thread-1" }
 
 
   async switchAgent(sessionId, agent) {

@@ -505,6 +505,38 @@ test("a failed compaction can be explicitly retried under the lane claim", async
   fixture.state.close()
 })
 
+for (const role of ["author", "reviewer"]) {
+  test(`diagnoses and explicitly retries failed ${role} PR feedback compaction`, async () => {
+    const fixture = await laneFixture({ state: "compacting", phase: "feedback_compacting" })
+    const lane = fixture.state.lane(fixture.worktree)
+    const evidence = { harness: "opencode", nativeSessionId: `ses_${role}`, aoeSessionId: role === "author" ? "opencode-1" : "codex-1" }
+    fixture.state.saveLane({ ...lane, authorHarness: "opencode", reviewerHarness: "opencode", [`${role}Evidence`]: evidence,
+      transitionCompaction: { kind: "pr-feedback", role, status: "failed", reason: "timed out", path: "/tmp/feedback", keys: ["review-1"], runtimePid: 999 },
+    })
+    assert.equal((await analyzeLane({ aoe: fixture.aoe, state: fixture.state, worktreePath: fixture.worktree })).verdict, "ambiguous")
+    fixture.aoe.compactOpenCode = async (id) => fixture.aoe.sent.push({ id })
+    const result = await resumeLane({ aoe: fixture.aoe, state: fixture.state, worktreePath: fixture.worktree, retryCompaction: true,
+      compactionEvidence: { readOpenCodeCompactions: () => [] } })
+    assert.equal(result.action.action, `sent:${role}:compact`)
+    assert.equal(result.analysis.verdict, "in_flight")
+    assert.equal(fixture.aoe.sent.length, 1)
+    fixture.state.close()
+  })
+}
+
+test("recovery refuses to retry an uncertain feedback delivery", async () => {
+  for (const status of ["dispatching", "failed"]) {
+    const fixture = await laneFixture({ state: "compacting", phase: "feedback_compacting" })
+    fixture.state.saveLane({ ...fixture.state.lane(fixture.worktree), transitionCompaction: {
+      kind: "pr-feedback", status, role: "reviewer", deliveryUncertain: status === "failed", reason: "delivery uncertain",
+    } })
+    assert.equal((await analyzeLane({ aoe: fixture.aoe, state: fixture.state, worktreePath: fixture.worktree })).verdict, "ambiguous")
+    await assert.rejects(resumeLane({ aoe: fixture.aoe, state: fixture.state, worktreePath: fixture.worktree, retryCompaction: true }), /Cannot retry uncertain feedback delivery/)
+    assert.equal(fixture.aoe.sent.length, 0)
+    fixture.state.close()
+  }
+})
+
 test("a lane claimed by another dispatcher refuses dispatch and the watcher skips it", async () => {
   const fixture = await laneFixture()
   await writeWorkflowHandoff(

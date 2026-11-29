@@ -211,6 +211,7 @@ test("starts one implementation session and one reviewer in its AoE worktree", a
     worktreeName: "issue-44-add-calendar-export",
     maxRounds: 5,
     planning: "not_required",
+    captureRuntime: new FakeCaptureRuntime(),
     openingPrompt: issueOpeningPrompt(issue),
   })
   assert.equal(lane.worktreePath, "/repo--issue-44-add-calendar-export")
@@ -218,11 +219,11 @@ test("starts one implementation session and one reviewer in its AoE worktree", a
     ["/repo", "issue/44-add-calendar-export"],
     ["/repo--issue-44-add-calendar-export", "codex"],
   ])
-  assert.equal(aoe.sent[0].sessionId, "open-44")
+  assert.equal(aoe.sent[0].sessionId, "open-attached")
   assert.equal(aoe.titles[0], "issue-44-add-calendar-export")
   const group = groupForWorktree(lane.worktreePath)
   assert.equal(aoe.groups[0], undefined)
-  assert.deepEqual(aoe.moved, [["open-44", group]])
+  assert.deepEqual(aoe.moved, [["open-attached", group]])
   assert.deepEqual(aoe.reviewerOptions, { extraArgs: [], group })
   assert.match(aoe.sent[0].message, /already-created AoE worktree/)
   assert.match(aoe.sent[0].message, /direct-build: begin implementation now/)
@@ -237,17 +238,18 @@ test("new lanes persist their issue identity independently of branch and worktre
   await state.open()
   t.after(async () => { state.close(); await rm(directory, { recursive: true, force: true }) })
   const issue = { number: 44, title: "Calendar export", url: "https://github.com/owner/repo/issues/44" }
-  const result = await startLane({ aoe: new FakeAoe(), state, repoPath: "/repo", issue, branch: "custom-branch", worktreeName: "custom-worktree", maxRounds: 5, openingPrompt: "Build" })
+  const result = await startLane({ aoe: new FakeAoe(), state, captureRuntime: new FakeCaptureRuntime(), repoPath: "/repo", issue, branch: "custom-branch", worktreeName: "custom-worktree", maxRounds: 5, openingPrompt: "Build" })
   assert.equal(state.lanesForIssue(issue.url)[0].worktreePath, result.worktreePath)
 })
 
 test("provisions and validates the worktree before starting either agent", async () => {
   const aoe = new FakeAoe(), state = new FakeState(), events = []
-  aoe.startSession = async () => events.push("start-author")
+  const attach = aoe.attachWorktreeSession.bind(aoe)
+  aoe.attachWorktreeSession = async (...args) => { events.push("start-author"); return attach(...args) }
   const add = aoe.addSession.bind(aoe)
   aoe.addSession = async (...args) => { events.push("start-reviewer"); return add(...args) }
   await startLane({
-    aoe, state, repoPath: "/repo", issue: { number: 44 }, branch: "issue/44-validate", openingPrompt: "build",
+    aoe, state, captureRuntime: new FakeCaptureRuntime(), repoPath: "/repo", issue: { number: 44 }, branch: "issue/44-validate", openingPrompt: "build",
     authorModel: "custom/author", reviewerModel: "custom/reviewer", planModel: "custom/planner",
     roles: { author: { key: "opencode", tool: "opencode" }, reviewer: { key: "opencode", tool: "opencode" } },
     provision: async (path) => { assert.equal(path, "/repo--issue-44-add-calendar-export"); events.push("provision") },
@@ -563,11 +565,12 @@ test("groups a newly started lane by its actual worktree path", async () => {
     worktreeName: "display-name-only",
     maxRounds: 5,
     planning: "not_required",
+    captureRuntime: new FakeCaptureRuntime(),
     openingPrompt: "build",
   })
 
   const group = groupForWorktree(lane.worktreePath)
-  assert.deepEqual(aoe.moved, [["open-44", group]])
+  assert.deepEqual(aoe.moved, [["open-attached", group]])
   assert.deepEqual(aoe.reviewerOptions, { extraArgs: [], group })
 })
 
@@ -594,7 +597,7 @@ test("uses the selected harness launch arguments for author and reviewer session
     reviewer: { key: "opencode", tool: "opencode" },
   }
   await startLane({
-    aoe, state, roles, repoPath: "/repo", issue: { number: 9, title: "Approved commands" }, branch: "issue/9-approved-commands",
+    aoe, state, roles, captureRuntime: new FakeCaptureRuntime(), repoPath: "/repo", issue: { number: 9, title: "Approved commands" }, branch: "issue/9-approved-commands",
     worktreeName: "issue-9-approved-commands", maxRounds: 5, planning: "not_required", openingPrompt: "author prompt",
   })
   assert.deepEqual(aoe.extraArgs, ["--approve-for-me"])
@@ -605,7 +608,7 @@ test("passes resolved author and reviewer models to AoE and persists them", asyn
   const aoe = new FakeAoe()
   const state = new FakeState()
   await startLane({
-    aoe, state, repoPath: "/repo", issue: { number: 10, title: "Models" },
+    aoe, state, captureRuntime: new FakeCaptureRuntime(), repoPath: "/repo", issue: { number: 10, title: "Models" },
     branch: "issue/10-models", worktreeName: "issue-10-models", maxRounds: 5,
     planning: "not_required", authorModel: "gpt-5.6-terra", reviewerModel: "gpt-5.6-astra", openingPrompt: "build",
   })

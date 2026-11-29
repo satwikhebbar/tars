@@ -113,6 +113,14 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
     return finish("in_flight", "plan-to-build compact transition is in progress")
   }
 
+  if (lane.phase === "feedback_compacting") {
+    const operation = lane.transitionCompaction
+    if (!operation || operation.status === "failed" || operation.status === "dispatching") {
+      return finish("ambiguous", operation?.reason ?? "feedback compaction or delivery outcome is uncertain; inspect the sessions")
+    }
+    return finish("in_flight", "PR feedback compaction is in progress")
+  }
+
   const overLimit = events.filter(
     (event) => !dispatched.has(event.key) && laneLimitViolation(lane, event) && matchesCurrentIteration(lane, event),
   )
@@ -228,7 +236,7 @@ function pendingVerdict(analysis, lane, event, session, dispatched) {
  * or `createSessions` is set, and each flag enables exactly one recovery action
  * only when the evidence supports it.
  */
-export async function resumeLane({ aoe, state, worktreePath, dispatch = false, unblock = false, createSessions = false, retryCompaction = false, captureRuntime, validateCommit }) {
+export async function resumeLane({ aoe, state, worktreePath, dispatch = false, unblock = false, createSessions = false, retryCompaction = false, captureRuntime, validateCommit, compactionEvidence }) {
   let analysis = await analyzeLane({ aoe, state, worktreePath })
 
   if (retryCompaction) {
@@ -238,6 +246,14 @@ export async function resumeLane({ aoe, state, worktreePath, dispatch = false, u
     try {
       analysis = await analyzeLane({ aoe, state, worktreePath })
       const lane = analysis.lane
+      if (lane.phase === "feedback_compacting" && analysis.verdict === "ambiguous") {
+        const operation = lane.transitionCompaction
+        if (!operation || operation.status === "dispatching" || operation.deliveryUncertain) throw new Error("Cannot retry uncertain feedback delivery automatically; inspect the author session and reconcile it first")
+        state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "ready", reason: null, runtimePid: null } })
+        const coordinator = new ReviewLoopCoordinator({ aoe, state, validateCommit, compactionEvidence })
+        const result = await coordinator.dispatchLane(state.lane(worktreePath))
+        return { analysis: await analyzeLane({ aoe, state, worktreePath }), action: result[0] ?? null }
+      }
       if (lane.phase !== "compacting" || analysis.verdict !== "ambiguous") throw new Error("Compaction can be retried only after an ambiguous or failed transition has been inspected")
       const events = (await readAllHandoffs(worktreePath)).map(classifyEvent).filter(Boolean)
       const verdict = events.find((event) => event.handoff.metadata.id === lane.planVerdictId && event.reviewKind === "plan")

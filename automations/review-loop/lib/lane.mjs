@@ -84,6 +84,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
   const authorLaunchArgs = openCodePlanning ? ["--agent", "tars-plan", ...modelArgs(planModel)] : modelArgs(codexPlanningModel ?? authorModel)
   const capture = investigationCapture ? await prepareCapture({ roles, codexHome: captureHome }) : null
   let authorNative = null
+  let reviewerNative = null
   let author
   let reviewer
   let worktreePath
@@ -107,7 +108,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       { harness: roles.reviewer, model: reviewerModel, role: "reviewer" },
       { harness: roles.author, model: planModel, role: "planning" },
     ], { cwd: worktreePath })
-    if (roles.author.key === "opencode" && (capture || openCodePlanning)) {
+    if (roles.author.key === "opencode") {
       authorNative = await createOpenCodeEvidence({
         worktreePath, role: "author", model: authorModel, harness: roles.author,
         agent: planning === "required" ? "tars-plan" : "build", buildModel: authorModel, planModel, runtime: captureRuntime,
@@ -121,15 +122,16 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       await aoe.startSession(author.id)
     }
     await aoe.moveSessionToGroup(author.id, group)
-    if (capture && roles.reviewer.key === "opencode") {
-      capture.roles.reviewer = await createOpenCodeEvidence({ worktreePath, role: "reviewer", model: reviewerModel, harness: roles.reviewer, agent: "build", buildModel: reviewerModel, runtime: captureRuntime })
+    if (roles.reviewer.key === "opencode") {
+      reviewerNative = await createOpenCodeEvidence({ worktreePath, role: "reviewer", model: reviewerModel, harness: roles.reviewer, agent: "build", buildModel: reviewerModel, runtime: captureRuntime })
+      if (capture) capture.roles.reviewer = reviewerNative
     }
     reviewer = await aoe.addSession(worktreePath, roles.reviewer.tool, `Issue ${issue.number} reviewer`, {
-      extraArgs: capture && roles.reviewer.key === "opencode" ? [] : [...(roles.reviewer.launchArgs ?? []), ...modelArgs(reviewerModel)],
+      extraArgs: reviewerNative ? [] : [...(roles.reviewer.launchArgs ?? []), ...modelArgs(reviewerModel)],
       group,
-      command: roles.reviewer.key === "opencode" && capture ? openCodeAttachCommand(capture.roles.reviewer) : captureLaunchCommand(roles.reviewer, capture?.roles.reviewer),
+      command: reviewerNative ? openCodeAttachCommand(reviewerNative) : captureLaunchCommand(roles.reviewer, capture?.roles.reviewer),
     })
-    if (capture?.roles.reviewer?.harness === "opencode") capture.roles.reviewer.aoeSessionId = reviewer.id
+    if (reviewerNative) reviewerNative.aoeSessionId = reviewer.id
     state.saveLane({
       worktreePath,
       authorSessionId: author.id,
@@ -151,7 +153,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       reviewerModel: reviewerModel ?? null,
       investigationCapture: capture?.mode ?? "off",
       authorEvidence: capture?.roles.author ?? authorNative,
-      reviewerEvidence: capture?.roles.reviewer ?? null,
+      reviewerEvidence: capture?.roles.reviewer ?? reviewerNative,
     })
     if (issue.url) state.bindLaneIssue?.(worktreePath, issueKey(issue.url))
     registered = true
@@ -163,6 +165,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
     if (!registered) {
       await cleanupFailedStart({ aoe, author, reviewer, worktreePath, repoPath, branch, capture, captureRuntime })
       if (!capture) await stopOpenCodeServer(authorNative, captureRuntime).catch(() => {})
+      if (!capture) await stopOpenCodeServer(reviewerNative, captureRuntime).catch(() => {})
     }
     throw error
   }

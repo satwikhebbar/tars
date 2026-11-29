@@ -38,7 +38,7 @@ Use `--once` for a single scan and `--max-rounds 5` to cap a lane. View register
 Refresh an existing CLI installation with `node setup.mjs provision`, then
 restart the shared watcher with `tars watch`. It checks approved
 lanes every 15 minutes for an open, non-draft PR on the worktree branch. Keep
-the AoE author session running and authenticate `gh` for the repository.
+both AoE sessions running and authenticate `gh` for the repository.
 Watcher logs include the local date, time, and UTC offset.
 
 The watcher picks up unresolved inline threads opened in a submitted review
@@ -51,8 +51,8 @@ When the author is ready, TARS sends the PR URL, review summaries, and thread
 data in a local JSON snapshot. The author uses that input and the existing
 reviewer handoff before pushing any fixes. TARS records each delivered review
 submission in SQLite, so a watcher restart does not repeat a successful
-dispatch and a later review can start another round. Failed sends are eligible
-again on the next poll. Dispatch records track delivery to AoE.
+dispatch and a later review can start another round. An uncertain delivery is
+held for inspection. Dispatch records track delivery to AoE.
 
 ## Retry rate-limited CodeRabbit reviews
 
@@ -433,6 +433,22 @@ select the lane by worktree path. The same command still adjusts `max_rounds`
 and requires at least one of `--max-rounds` / `--review-budget`.
 
 ## Re-reviewing feedback on an existing PR
+
+When the watcher detects a new eligible GitHub review, it first compacts the
+author and reviewer sessions in sequence, then sends the saved feedback to the
+author. TARS waits for a new completed native compaction record for each role;
+the watcher can process other lanes while waiting. Codex uses `/status` to
+identify the terminal's current thread and `/compact` to request compaction;
+TARS reads its thread history without resuming the thread or taking its writer.
+OpenCode uses its recorded native session ID and the default `Ctrl+X`, `C`
+shortcut. Both sessions must be idle or waiting. This automatic transition
+currently supports Codex and OpenCode roles; other harnesses are skipped and
+reported by the watcher.
+Use `tars lane diagnose` to inspect a failed transition and, after inspecting
+the affected session, `tars lane resume --worktree <path> --retry-compaction`
+to retry. An uncertain feedback delivery needs manual reconciliation rather than
+an automatic retry. Manual reopens that the author has already published are
+handled as handoffs, since TARS cannot compact before work that already happened.
 
 An approved lane stays idle unless OpenCode publishes a new committed
 `implementation-response` with boolean `reopen: true`. This is the deliberate
