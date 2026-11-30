@@ -806,6 +806,36 @@ test("a manual reopen published during feedback polling prevents automatic dispa
   f.state.close()
 })
 
+test("merged PR requests issue closure once and retains the lane", async () => {
+  const f = await laneFixture()
+  f.state.saveLane({ ...f.state.lane(f.worktree), state: "approved" })
+  f.coordinator.pollPrFeedback = true
+  f.coordinator.readFeedback = async () => ({ url: "https://example.test/pr", state: "MERGED", reviews: [] })
+  assert.equal((await f.coordinator.processAll())[0].action, "sent:author:close-issue")
+  assert.match(f.aoe.sent.at(-1).message, /close-issue/)
+  f.coordinator.nextPrFeedbackPoll.clear()
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  assert.equal(f.state.lane(f.worktree).state, "approved")
+  f.state.close()
+})
+
+test("conflicts wait for unresolved feedback and request review before push", async () => {
+  const f = await laneFixture()
+  f.state.saveLane({ ...f.state.lane(f.worktree), state: "approved" })
+  f.coordinator.pollPrFeedback = true
+  let reviews = [{ key: "review-1" }]
+  f.state.markDispatched(f.worktree, "review-1", {})
+  f.coordinator.readFeedback = async () => ({ url: "https://example.test/pr", state: "OPEN", mergeable: "CONFLICTING", headRefOid: "head", baseRefOid: "base", reviews })
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  reviews = []
+  f.coordinator.nextPrFeedbackPoll.clear()
+  assert.equal((await f.coordinator.processAll())[0].action, "sent:author:resolve-conflicts")
+  assert.match(f.aoe.sent.at(-1).message, /reviewer to approve.*before pushing/)
+  f.coordinator.nextPrFeedbackPoll.clear()
+  assert.deepEqual(await f.coordinator.processAll(), [])
+  f.state.close()
+})
+
 for (const harness of ["codex", "opencode"]) {
   test(`both roles can compact distinct ${harness} sessions`, async () => {
     const f = await laneFixture({ authorHarness: harness, reviewerHarness: harness })

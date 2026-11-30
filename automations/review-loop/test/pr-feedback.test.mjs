@@ -28,3 +28,13 @@ test("submitted bot reviews can wake the author when the bot has push access", a
     { key: `pr-feedback:review-true:${submittedAt}`, author: "review-bot", threads: ["thread-true"] },
   ])
 })
+
+test("merged PRs are returned without querying review threads", async () => {
+  let calls = 0
+  const result = await readPrFeedback(process.cwd(), { exec: async () => {
+    calls++
+    return { stdout: JSON.stringify({ url: "https://github.com/a/b/pull/1", state: "MERGED" }) }
+  } })
+  assert.equal(result.state, "MERGED")
+  assert.equal(calls, 1)
+})

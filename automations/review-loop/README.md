@@ -43,6 +43,14 @@ Watcher logs include the local date, time, and UTC offset.
 
 The watcher picks up unresolved inline threads opened in a submitted review
 by a person or bot with push access. The first poll can pick up existing threads.
+
+The same poll detects a merged PR and asks the author to use `close-issue`;
+the lane remains available for the operator to shut down. For an open PR,
+GitHub's definite conflicting status triggers conflict resolution only after
+eligible review threads are resolved. The author commits the resolution and
+reopens the TARS review loop before pushing. A changed PR head or base can
+trigger a new conflict follow-up. An uncertain message delivery blocks the
+lane for operator inspection rather than sending the request twice.
 Draft or dismissed reviews, standalone replies, and reviews with only a
 summary are outside this trigger. The manual `address-pr-feedback` workflow
 remains available for those cases.

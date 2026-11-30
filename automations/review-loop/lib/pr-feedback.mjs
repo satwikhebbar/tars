@@ -38,11 +38,12 @@ export async function readPrFeedback(worktreePath, { exec = execFileAsync } = {}
   }
   let pr
   try {
-    pr = await gh(["pr", "view", "--json", "id,url,state,isDraft"])
+    pr = await gh(["pr", "view", "--json", "id,url,state,isDraft,mergeable,headRefOid,baseRefOid"])
   } catch (error) {
     if (/^no pull requests found for branch\b/im.test(error.stderr ?? "")) return null
     throw error
   }
+  if (pr.state === "MERGED") return { url: pr.url, state: pr.state, reviews: [] }
   if (pr.state !== "OPEN" || pr.isDraft) return null
 
   const { hostname } = new URL(pr.url)
@@ -69,7 +70,7 @@ export async function readPrFeedback(worktreePath, { exec = execFileAsync } = {}
       })
     }
   }
-  return { url: pr.url, reviews: [...reviews.values()].sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)) }
+  return { url: pr.url, state: pr.state, mergeable: pr.mergeable, headRefOid: pr.headRefOid, baseRefOid: pr.baseRefOid, reviews: [...reviews.values()].sort((a, b) => a.submittedAt.localeCompare(b.submittedAt)) }
 }
 
 export async function snapshotPrFeedback(feedback) {

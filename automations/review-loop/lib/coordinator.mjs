@@ -174,7 +174,7 @@ export class ReviewLoopCoordinator {
         } else {
           this.state.markDispatched(lane.worktreePath, event.key, { boundaryKind: "terminal" })
         }
-        this.state.saveLane({ ...lane, state: event.outcome })
+        this.state.saveLane({ ...lane, state: event.outcome, ...(event.outcome === "approved" && lane.transitionCompaction?.kind === "pr-conflict" ? { transitionCompaction: null } : {}) })
         results.push({ event, action: event.outcome })
         break
       }
@@ -256,12 +256,34 @@ export class ReviewLoopCoordinator {
       if (!await authorReady()) return []
       const feedback = await this.readFeedback(worktreePath)
       if (!feedback) return []
+      const unresolvedReviews = feedback.reviews.length
       feedback.reviews = feedback.reviews.filter(({ key }) => !this.state.hasDispatched(worktreePath, key))
-      if (!feedback.reviews.length || !await authorReady()) return []
+      const lifecycleKey = feedback.state === "MERGED" ? `pr-merged:${feedback.url}`
+        : feedback.mergeable === "CONFLICTING" && feedback.headRefOid && feedback.baseRefOid && !unresolvedReviews
+          ? `pr-conflict:${feedback.url}:${feedback.headRefOid}:${feedback.baseRefOid}` : null
+      if ((!lifecycleKey && !feedback.reviews.length) || !await authorReady()) return []
 
       // A manual author turn may have published a reopen while GitHub was queried.
       const { handoffs, invalidHandoffs } = await handoffsFor(worktreePath)
       if (invalidHandoffs.length || handoffs.map(classifyEvent).some((event) => event?.reopensLane && !this.state.hasDispatched(worktreePath, event.key))) return []
+
+      if (lifecycleKey) {
+        if (this.state.hasDispatched(worktreePath, lifecycleKey)) return []
+        const merged = feedback.state === "MERGED"
+        // Persist before delivery: a crash or failed send must not cause a duplicate author turn.
+        this.state.saveLane({ ...lane, state: "blocked", transitionCompaction: { kind: "pr-lifecycle", key: lifecycleKey, status: "dispatching" } })
+        try {
+          const prompt = merged
+            ? `Review-loop: PR ${feedback.url} has been merged. Use the close-issue skill to close the issue.`
+            : `Review-loop: PR ${feedback.url} has merge conflicts. Resolve them, validate and commit the resolution, then publish an implementation-response with reopen: true using handoff-review and tars handoff publish. Wait for the TARS reviewer to approve the commit before pushing it to the existing PR.`
+          const dispatchId = await this.sendAuthorPrompt({ ...lane, phase: "post_pr_feedback" }, authorSessionId, prompt)
+          this.state.markDispatched(worktreePath, lifecycleKey, { dispatchId, destinationRole: "author" })
+          this.state.saveLane({ ...lane, state: "approved", ...(merged ? {} : { phase: "post_pr_feedback" }), transitionCompaction: merged ? null : { kind: "pr-conflict" } })
+          return [{ action: merged ? "sent:author:close-issue" : "sent:author:resolve-conflicts", id: feedback.url }]
+        } catch (error) {
+          return [{ action: "lifecycle delivery uncertain", id: `${worktreePath}: ${error.message}` }]
+        }
+      }
 
       const path = await this.snapshotFeedback(feedback)
       this.state.saveLane({ ...lane, state: "compacting", phase: "feedback_compacting", transitionCompaction: {
@@ -595,6 +617,7 @@ function promptFor(lane, event) {
   }
   if (event.destination === "terminal" && event.outcome === "approved") {
     if (lane.phase === "post_pr_feedback") {
+      if (lane.transitionCompaction?.kind === "pr-conflict") return `Review-loop: the conflict resolution handoff review is approved. Push the approved branch to its configured remote to update the existing pull request. Report the PR URL and any push failure.`
       return `Review-loop: the follow-up handoff review is approved. Push the approved branch to its configured remote so the existing pull request is updated. Then use address-pr-feedback to reply in the original GitHub threads for comments addressed by code changes, referencing the approved commit, and verify each reply is visible. Report the remote branch, existing PR URL, and any reply failures when finished. Do not create another handoff for this current push task, archive handoff files, inspect TARS internals, or make implementation changes unless needed to resolve a push blocker. If the user later asks you to address new feedback on this existing pull request, that is an explicit follow-up workflow: use address-pr-feedback and publish an implementation-response with reopen: true.`
     }
     return `Review-loop: the handoff review is approved and complete. Push the approved branch to its configured remote and create a pull request. Report the remote branch and PR URL when finished. Do not create another handoff for this current push/PR task, archive handoff files, inspect TARS internals, or make implementation changes unless needed to resolve a push or PR blocker. If the user later asks you to address feedback on this pull request, that is an explicit follow-up workflow: use address-pr-feedback and publish an implementation-response with reopen: true.`
