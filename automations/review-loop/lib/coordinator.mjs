@@ -74,7 +74,8 @@ export class ReviewLoopCoordinator {
     if (!token) return []
     const renewal = startClaimRenewal(() => this.state.renewLaneClaim(lane.worktreePath, token))
     try {
-      return await this.dispatchLane(lane)
+      const current = this.state.lane(lane.worktreePath)
+      return current ? await this.dispatchLane(current) : []
     } finally {
       renewal.stop()
       this.state.releaseLane(lane.worktreePath, token)
@@ -136,8 +137,8 @@ export class ReviewLoopCoordinator {
       return this.dispatchPrFeedback(lane)
     }
     const sessions = await this.aoe.runningSessions()
-    const states = new Map(sessions.map((session) => [session.session, session.state]))
-    const transition = await this.advancePlanTransition(lane, states)
+    const runtimes = new Map(sessions.map((session) => [session.session, session]))
+    const transition = await this.advancePlanTransition(lane, runtimes)
     if (transition) return [transition]
     // A saved transition owns the lane even if the command delivery outcome is
     // unknown. Do not redispatch its verdict after a crash or failed send.
@@ -156,7 +157,7 @@ export class ReviewLoopCoordinator {
       if (event.destination === "terminal") {
         if (event.outcome === "approved") {
           const sessionId = lane.authorSessionId
-          if (!ACTIVE_STATES.has(String(states.get(sessionId)).toLowerCase())) continue
+          if (!ACTIVE_STATES.has(String(runtimes.get(sessionId)?.state).toLowerCase())) continue
           if (hasNextIteration(lane, event)) {
             const nextIteration = lane.currentIteration + 1
             const dispatchId = await this.sendAuthorPrompt(
@@ -179,25 +180,16 @@ export class ReviewLoopCoordinator {
         break
       }
       const sessionId = event.destination === "reviewer" ? lane.reviewerSessionId : lane.authorSessionId
-      if (!ACTIVE_STATES.has(String(states.get(sessionId)).toLowerCase())) continue
+      if (!ACTIVE_STATES.has(String(runtimes.get(sessionId)?.state).toLowerCase())) continue
       if (event.destination === "author" && event.reviewKind === "plan" && event.outcome === "approved") {
-        if (lane.authorHarness !== "opencode") {
+        const harness = lane.authorHarness
+        if (harness !== "opencode" && harness !== "codex") {
           const building = { ...lane, state: "implementing", phase: "building", planVerdictPath: event.handoff.path, planVerdictId: event.handoff.metadata.id, iterationCount: iterationCountFor(event.handoff.metadata), currentIteration: 1, prReviewReserve: 3, reviewBudget: reviewBudgetFor(event.handoff.metadata) }
-          if (usesSeparateCodexModels(lane)) await this.aoe.switchModel(sessionId, lane.authorModel)
-          const dispatchId = await this.sendAuthorPrompt(building, sessionId, iterationPrompt(lane, event.handoff.metadata.workflow_id, event.handoff.path, 1, event.round + 1))
+          const dispatchId = await this.sendAuthorPrompt(building, sessionId, iterationPrompt(building, event.handoff.metadata.workflow_id, event.handoff.path, 1, event.round + 1))
           this.state.dispatch(lane.worktreePath, event.key, building, { dispatchId, destinationRole: "author" })
           results.push({ event, action: "sent:author:build" })
           break
         }
-        const startedAt = Date.now()
-        const nativeSessionId = lane.authorEvidence?.nativeSessionId
-        if (!nativeSessionId || lane.authorEvidence?.aoeSessionId !== sessionId) {
-          results.push({ event, action: "compaction failed", reason: "OpenCode native session binding is missing or does not match the author session" })
-          break
-        }
-        let baseline
-        try { baseline = this.compactionEvidence.readOpenCodeCompactions({ sessionId: nativeSessionId }).map((item) => item.id) }
-        catch (error) { results.push({ event, action: "compaction failed", reason: `cannot inspect OpenCode native history: ${error.message}` }); break }
         const transition = {
           ...lane,
           state: "compacting",
@@ -205,16 +197,29 @@ export class ReviewLoopCoordinator {
           transitionHandoffPath: event.handoff.path,
           transitionWorkflowId: event.handoff.metadata.workflow_id,
           transitionRequestedAt: new Date().toISOString(),
-          transitionCompaction: { status: "requested", nativeSessionId, baseline, startedAt, aoeSessionId: sessionId },
           planVerdictPath: event.handoff.path,
           planVerdictId: event.handoff.metadata.id,
           iterationCount: iterationCountFor(event.handoff.metadata),
           currentIteration: 1,
           prReviewReserve: 3, reviewBudget: reviewBudgetFor(event.handoff.metadata),
         }
-        this.state.dispatch(lane.worktreePath, event.key, transition, { boundaryKind: "command" })
         try {
-          await this.aoe.compactOpenCode(sessionId)
+          const nativeSessionId = harness === "codex" ? await this.aoe.codexThreadId(sessionId) : lane.authorEvidence?.nativeSessionId
+          if (harness === "opencode" && (!nativeSessionId || lane.authorEvidence?.aoeSessionId !== sessionId)) {
+            throw new Error("OpenCode native session binding is missing or does not match the author session")
+          }
+          const baseline = (await this.readPlanCompactions(harness, nativeSessionId, lane.worktreePath)).map((item) => item.id)
+          transition.transitionCompaction = { status: "requested", harness, nativeSessionId, baseline, startedAt: Date.now(), aoeSessionId: sessionId, runtimePid: runtimes.get(sessionId)?.pid ?? null }
+        } catch (error) {
+          const reason = `cannot prepare author compaction: ${error.message}`
+          this.state.saveLane({ ...transition, transitionCompaction: { status: "failed", reason } })
+          results.push({ event, action: "compaction failed", reason })
+          break
+        }
+        this.state.dispatch(lane.worktreePath, event.key, transition, { boundaryKind: "command", destinationRole: "author" })
+        try {
+          if (harness === "codex") await this.aoe.send(sessionId, "/compact", { noRevive: true })
+          else await this.aoe.compactOpenCode(sessionId)
         } catch (error) {
           this.state.saveLane({ ...transition, transitionCompaction: { ...transition.transitionCompaction, status: "failed", reason: `compaction delivery uncertain: ${error.message}` } })
           results.push({ event, action: "compaction failed", reason: error.message })
@@ -375,7 +380,13 @@ export class ReviewLoopCoordinator {
     } catch (error) { return fail(`cannot confirm ${role} compaction: ${error.message}`) }
   }
 
-  async advancePlanTransition(lane, states) {
+  async readPlanCompactions(harness, nativeSessionId, worktreePath) {
+    return harness === "codex"
+      ? this.compactionEvidence.readCodexCompactions({ threadId: nativeSessionId, worktreePath })
+      : this.compactionEvidence.readOpenCodeCompactions({ sessionId: nativeSessionId })
+  }
+
+  async advancePlanTransition(lane, runtimes) {
     if (lane.phase !== "compacting") return null
     if (!lane.transitionHandoffPath) return null
     const planVerdictPath = await planVerdictPathFor(lane)
@@ -386,30 +397,35 @@ export class ReviewLoopCoordinator {
     if (!verdict || !this.state.hasDispatched(lane.worktreePath, verdict.key)) return null
     const operation = lane.transitionCompaction
     if (!operation || operation.status === "failed") return null
-    const fail = (reason) => {
-      this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "failed", reason } })
-      return { event: { handoff: { metadata: { id: lane.transitionWorkflowId } } }, action: "compaction failed", reason }
+    const fail = (reason, deliveryUncertain = false) => {
+      this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "failed", reason, deliveryUncertain } })
+      return { event: verdict, action: deliveryUncertain ? "implementation delivery uncertain" : "compaction failed", reason }
     }
-    if (operation.aoeSessionId !== lane.authorSessionId) return fail("author session changed during compaction")
+    if (operation.status === "dispatching") return fail("implementation delivery outcome is uncertain; inspect the author session", true)
+    const harness = operation.harness ?? "opencode"
+    if (harness !== lane.authorHarness || operation.aoeSessionId !== lane.authorSessionId) return fail("author session changed during compaction")
     if (Date.now() - operation.startedAt > COMPACTION_TIMEOUT_MS) return fail("compaction confirmation timed out")
-    const state = String(states.get(lane.authorSessionId)).toLowerCase()
-    if (!ACTIVE_STATES.has(state)) return null
+    const runtime = runtimes.get(lane.authorSessionId)
+    if (!ACTIVE_STATES.has(String(runtime?.state).toLowerCase())) return null
+    if (operation.runtimePid && runtime.pid && operation.runtimePid !== runtime.pid) return fail("author session restarted during compaction")
     if (operation.status !== "requested" || !operation.nativeSessionId || !Array.isArray(operation.baseline)) return null
     let observed
-    try { observed = this.compactionEvidence.readOpenCodeCompactions({ sessionId: operation.nativeSessionId }).filter((item) => !operation.baseline.includes(item.id)) }
-    catch (error) { return fail(`cannot inspect OpenCode native history: ${error.message}`) }
+    try { observed = (await this.readPlanCompactions(harness, operation.nativeSessionId, lane.worktreePath)).filter((item) => !operation.baseline.includes(item.id)) }
+    catch (error) { return fail(`cannot inspect author native history: ${error.message}`) }
     if (observed.length > 1 || observed.some((item) => ["failed", "ambiguous"].includes(item.status))) return fail("compaction failed or its native result is ambiguous")
     if (observed.length !== 1 || observed[0].status !== "completed") return null
-    const eventKey = `plan-build:${lane.transitionWorkflowId}:${lane.transitionHandoffPath}`
-    if (this.state.hasDispatched(lane.worktreePath, eventKey)) return null
-    await this.aoe.switchAgent(lane.authorSessionId, "build")
-    const dispatchId = await this.sendAuthorPrompt(
-      lane,
-      lane.authorSessionId,
-      iterationPrompt(lane, lane.transitionWorkflowId, planVerdictPath, lane.currentIteration, planVerdict.metadata.round + 1),
-    )
-    this.state.markDispatched(lane.worktreePath, eventKey, { dispatchId, destinationRole: "author" })
-    this.state.saveLane({
+    // Older watchers journaled the kickoff separately from the verdict.
+    const legacyKickoffKey = `plan-build:${lane.transitionWorkflowId}:${lane.transitionHandoffPath}`
+    if (this.state.hasDispatched(lane.worktreePath, legacyKickoffKey)) return null
+    try {
+      if (harness === "codex") {
+        await this.aoe.ensureCodexDefaultMode(lane.authorSessionId, operation.nativeSessionId)
+        if (usesSeparateCodexModels(lane)) await this.aoe.switchModel(lane.authorSessionId, lane.authorModel)
+      } else {
+        await this.aoe.switchAgent(lane.authorSessionId, "build")
+      }
+    } catch (error) { return fail(`cannot prepare author for implementation: ${error.message}`) }
+    const building = {
       ...lane,
       state: "implementing",
       phase: "building",
@@ -417,8 +433,18 @@ export class ReviewLoopCoordinator {
       transitionWorkflowId: null,
       transitionRequestedAt: null,
       transitionCompaction: null,
-    })
-    return { event: { handoff: { metadata: { id: lane.transitionWorkflowId } } }, action: "sent:author:build" }
+    }
+    this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "dispatching" } })
+    try {
+      const dispatchId = await this.sendPrompt(
+        lane,
+        lane.authorSessionId,
+        iterationPrompt(lane, lane.transitionWorkflowId, planVerdictPath, lane.currentIteration, planVerdict.metadata.round + 1),
+        harness === "codex" ? { noRevive: true } : undefined,
+      )
+      this.state.dispatch(lane.worktreePath, verdict.key, building, { dispatchId, destinationRole: "author" }, { replaceCommand: true })
+    } catch (error) { return fail(`implementation delivery outcome is uncertain: ${error.message}`, true) }
+    return { event: verdict, action: "sent:author:build" }
   }
 
   async sendAuthorPrompt(lane, sessionId, prompt) {
@@ -670,5 +696,5 @@ function hasNextIteration(lane, event) {
 }
 
 function iterationPrompt(lane, workflowId, planVerdictPath, iteration, round) {
-  return `Continue the approved TARS plan. Read ${planVerdictPath} and implement iteration ${iteration} of ${lane.iterationCount} only. Keep the branch buildable and verified. When this iteration is committed and verified, publish an implementation-response with created_by: author, workflow_id ${workflowId}, round ${round}, iteration ${iteration}. Draft it outside .agent-handoff/ and omit head_commit, then run tars handoff publish --file <draft-path> from this worktree; TARS inserts Git HEAD, validates, and publishes atomically. Do not start a later iteration, push, or create a pull request yet.`
+  return `Continue the approved TARS plan. The reviewer approved the plan, so the planning-only restrictions have ended. You are authorized to edit implementation files now. Read ${planVerdictPath} and implement iteration ${iteration} of ${lane.iterationCount} only. Continue through implementation, verification, commit, and handoff publication unless a concrete blocker requires input. When this iteration is committed and verified, publish an implementation-response with created_by: author, workflow_id ${workflowId}, round ${round}, iteration ${iteration}. Draft it outside .agent-handoff/ and omit head_commit, then run tars handoff publish --file <draft-path> from this worktree; TARS inserts Git HEAD, validates, and publishes atomically. Do not start a later iteration, push, or create a pull request yet.`
 }

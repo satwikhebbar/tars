@@ -125,6 +125,8 @@ test("Codex switches models only on plan approval and waits for confirmation", a
   t.after(() => state.close())
   state.saveLane({ ...state.lane(worktree), planModel: "gpt-6.2-sol", authorModel: "gpt-6-luna" })
   const switches = []
+  const modes = []
+  aoe.ensureCodexDefaultMode = async (id, thread) => modes.push([id, thread])
   aoe.switchModel = async (id, model) => {
     assert.equal(id, "opencode-1")
     switches.push(model)
@@ -134,20 +136,27 @@ test("Codex switches models only on plan approval and waits for confirmation", a
   assert.deepEqual(switches, [])
   assert.match(aoe.sent[0].message, /revise the plan/)
   await writeWorkflowHandoff(worktree, "inbox/approved.md", "id: approved\ntype: plan-review-verdict\ncreated_by: reviewer\nworkflow_id: 45\nround: 2\noutcome: approved\niteration_count: 1\nreview_budget: 1")
-  const switchModel = aoe.switchModel
-  aoe.switchModel = async () => { throw new Error("model switch unconfirmed") }
-  await assert.rejects(coordinator.processAll(), /model switch unconfirmed/)
-  assert.equal(state.lane(worktree).phase, "planning")
-  assert.equal(aoe.sent.length, 1)
-
-  aoe.switchModel = switchModel
+  assert.equal((await coordinator.processAll())[0].action, "sent:author:compact")
+  assert.equal(state.lane(worktree).phase, "compacting")
+  assert.equal(aoe.sent[1].message, "/compact")
+  const pendingTransition = state.lane(worktree)
+  aoe.codexCompactionStatus = "pending"
   await coordinator.processAll()
+  assert.deepEqual(modes, [])
+  assert.deepEqual(switches, [])
+  assert.equal(aoe.sent.length, 2)
+
+  aoe.codexCompactionStatus = "completed"
+  await coordinator.processAll()
+  assert.deepEqual(modes, [["opencode-1", "thread-1"]])
   assert.deepEqual(switches, ["gpt-6-luna"])
   assert.equal(state.lane(worktree).phase, "building")
-  assert.equal(aoe.sent[1].sessionId, "opencode-1")
-  assert.match(aoe.sent[1].message, /Continue the approved TARS plan/)
-  await coordinator.processAll()
-  assert.equal(aoe.sent.length, 2)
+  assert.equal(aoe.sent[2].sessionId, "opencode-1")
+  assert.equal(aoe.sent[2].options.noRevive, true)
+  assert.match(aoe.sent[2].message, /planning-only restrictions have ended/)
+  assert.equal(state.dispatchRecords(worktree).get("plan-verdict:approved:approved").boundaryKind, "prompt")
+  await coordinator.processLane(pendingTransition)
+  assert.equal(aoe.sent.length, 3)
 
   await writeWorkflowHandoff(worktree, "inbox/implementation.md", "id: implementation\ntype: implementation-response\ncreated_by: author\nworkflow_id: 45\nround: 3\nhead_commit: def456")
   await coordinator.processAll()
@@ -155,6 +164,43 @@ test("Codex switches models only on plan approval and waits for confirmation", a
   await coordinator.processAll()
   assert.match(aoe.sent.at(-1).message, /address its requested changes/)
   assert.deepEqual(switches, ["gpt-6-luna"])
+})
+
+for (const failure of ["mode", "model"]) {
+  test(`Codex withholds implementation when the ${failure} confirmation fails`, async (t) => {
+    const { worktree, state, aoe, coordinator } = await laneFixture({ authorHarness: "codex" })
+    t.after(() => state.close())
+    state.saveLane({ ...state.lane(worktree), planModel: "gpt-6.2-sol", authorModel: "gpt-6-luna" })
+    aoe.ensureCodexDefaultMode = async () => { if (failure === "mode") throw new Error("unconfirmed mode") }
+    aoe.switchModel = async () => { throw new Error("unconfirmed model") }
+    await writeWorkflowHandoff(worktree, "inbox/approved.md", "id: approved\ntype: plan-review-verdict\ncreated_by: reviewer\nworkflow_id: 45\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 1")
+    await coordinator.processAll()
+    aoe.codexCompactionStatus = "completed"
+    assert.match((await coordinator.processAll())[0].reason, new RegExp(`unconfirmed ${failure}`))
+    assert.deepEqual(await coordinator.processAll(), [])
+    assert.deepEqual(aoe.sent.map(({ message }) => message), ["/compact"])
+    assert.equal(state.lane(worktree).phase, "compacting")
+  })
+}
+
+test("a Codex lane with one model still compacts once and withholds a duplicate kickoff after uncertain delivery", async (t) => {
+  const { worktree, state, aoe, coordinator } = await laneFixture({ authorHarness: "codex" })
+  t.after(() => state.close())
+  aoe.ensureCodexDefaultMode = async () => {}
+  aoe.switchModel = async () => assert.fail("a one-model lane should keep the active model")
+  const send = aoe.send.bind(aoe)
+  aoe.send = async (id, message, options) => {
+    await send(id, message, options)
+    if (message !== "/compact") throw new Error("delivery acknowledgement lost")
+  }
+  await writeWorkflowHandoff(worktree, "inbox/approved.md", "id: approved\ntype: plan-review-verdict\ncreated_by: reviewer\nworkflow_id: 45\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 1")
+  await coordinator.processAll()
+  aoe.codexCompactionStatus = "completed"
+  assert.equal((await coordinator.processAll())[0].action, "implementation delivery uncertain")
+  const restarted = new ReviewLoopCoordinator({ aoe, state, validateCommit: async () => [], compactionEvidence: coordinator.compactionEvidence })
+  assert.deepEqual(await restarted.processAll(), [])
+  assert.equal(aoe.sent.length, 2)
+  assert.equal(state.lane(worktree).transitionCompaction.deliveryUncertain, true)
 })
 
 test("plan approval compacts then starts Build mode without approving the lane", async () => {
@@ -919,8 +965,8 @@ class FakeAoe {
     ]
   }
 
-  async send(sessionId, message) {
-    this.sent.push({ sessionId, message })
+  async send(sessionId, message, options) {
+    this.sent.push({ sessionId, message, ...(options ? { options } : {}) })
   }
 
   async compactOpenCode(sessionId) {

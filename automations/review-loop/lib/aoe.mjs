@@ -66,16 +66,35 @@ export class AoeClient {
   }
 
   async codexThreadId(sessionId, { attempts = 20, pollIntervalMs = 250 } = {}) {
+    return (await this.codexStatus(sessionId, { attempts, pollIntervalMs })).threadId
+  }
+
+  async codexStatus(sessionId, { attempts = 20, pollIntervalMs = 250 } = {}) {
     const before = (await this.captureSession(sessionId, 200)).content ?? ""
     await this.send(sessionId, "/status", { noRevive: true })
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       await delay(pollIntervalMs)
       const after = (await this.captureSession(sessionId, 200)).content ?? ""
-      const command = after.lastIndexOf("\n/status")
-      const current = command < 0 ? [] : codexStatusIds(after.slice(command))
-      if (after !== before && current.length === 1) return current[0]
+      const command = [...after.matchAll(/^[ \t]*\/status[ \t]*$/gm)].at(-1)
+      const output = command ? after.slice(command.index) : ""
+      const ids = codexStatusIds(output)
+      if (after !== before && ids.length === 1) {
+        const mode = output.match(/^\s*Collaboration mode:\s*(\S+)[ \t]*$/m)?.[1]
+        return { threadId: ids[0], mode }
+      }
     }
     throw new Error(`Codex session ${sessionId} did not display a fresh, unambiguous /status session ID.`)
+  }
+
+  async ensureCodexDefaultMode(sessionId, threadId) {
+    const status = await this.codexStatus(sessionId)
+    if (status.threadId !== threadId) throw new Error("Codex author thread changed during plan approval")
+    if (status.mode === "Default") return
+    if (status.mode !== "Plan") throw new Error("Could not verify the Codex collaboration mode")
+    const paneId = await this.sessionPane(sessionId)
+    await execFileAsync(this.tmuxCommand, ["send-keys", "-t", paneId, "BTab"])
+    const updated = await this.codexStatus(sessionId)
+    if (updated.threadId !== threadId || updated.mode !== "Default") throw new Error("Codex did not confirm Default mode in the planning thread")
   }
 
   async sendKey(sessionId, ...keys) {
@@ -84,6 +103,13 @@ export class AoeClient {
   }
 
   async openCodePane(sessionId) {
+    const paneId = await this.sessionPane(sessionId)
+    const capture = await this.captureSession(sessionId)
+    if (!agentLabelFromCapture(capture.content)) throw new Error(`Could not verify the OpenCode agent in AoE session ${sessionId}.`)
+    return paneId
+  }
+
+  async sessionPane(sessionId) {
     const { stdout } = await execFileAsync(this.tmuxCommand, [
       "list-panes",
       "-a",
@@ -98,8 +124,6 @@ export class AoeClient {
     // AoE can keep a shell wrapper as pane_current_command while OpenCode is
     // its foreground child. Never guess when the AoE session has multiple panes.
     if (panes.length !== 1) throw new Error(`Expected one tmux pane for AoE session ${sessionId}; found ${panes.length}.`)
-    const capture = await this.captureSession(sessionId)
-    if (!agentLabelFromCapture(capture.content)) throw new Error(`Could not verify the OpenCode agent in AoE session ${sessionId}.`)
     return panes[0][1]
   }
 

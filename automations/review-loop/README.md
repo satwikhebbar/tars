@@ -122,12 +122,21 @@ tars lane start --repo /absolute/path/to/main-checkout --issue 44 \
 ```
 
 The Codex author plans and revises on the planning model. After approval, TARS
-confirms the switch to the implementation model in the same Codex chat before
-sending the first implementation prompt. Follow-up handoffs use the active model
-in that chat. TARS launches replacement author sessions with the configured
-model for the lane's current phase. This requires a Codex CLI with inline
-`/model <model>` support. If only the planning model is set, TARS resolves
-Codex's default implementation model in the worktree at startup.
+compacts the same chat with `/compact` and waits for a completed native
+compaction record. It verifies Default collaboration mode in `/status`, using
+the default Shift+Tab shortcut if the chat is in native Plan mode. If the
+planning and implementation models differ, TARS then confirms the switch with
+`/model <model>`. The kickoff prompt ends the TARS planning restrictions and
+authorizes work on the approved iteration. Follow-up handoffs use the active
+model in that chat. TARS launches replacement author sessions with the
+configured model for the lane's current phase. If only the planning model is
+set, TARS resolves Codex's default implementation model in the worktree at startup.
+
+The watcher continues processing other lanes while compaction runs. If the
+transition fails, inspect the author session and run `tars lane diagnose`.
+After confirming the implementation prompt was never delivered, use
+`tars lane resume --worktree <path> --retry-compaction` to retry a failed
+transition.
 
 `--issue` requires an existing, open GitHub issue number. Although `gh issue view` also
 accepts pull requests, TARS rejects PR URLs and mismatched issue numbers before

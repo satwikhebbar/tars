@@ -131,6 +131,29 @@ test("reads only a fresh Codex status session ID", async () => {
   await assert.rejects(client.codexThreadId("reviewer", { attempts: 1, pollIntervalMs: 0 }), /fresh/)
 })
 
+test("leaves a Codex author in Default or switches from Plan and confirms the same thread", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "tars-codex-tmux-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const command = join(root, "tmux")
+  const log = join(root, "calls")
+  await writeFile(command, `#!${process.execPath}
+const fs = require("node:fs")
+const args = process.argv.slice(2)
+if (args[0] === "list-panes") process.stdout.write("aoe_12345678\\t%12\\n")
+else fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n")
+`)
+  await chmod(command, 0o755)
+  const client = new AoeClient("aoe", command)
+  const session = "1234567890abcdef"
+  const status = (mode, threadId = "thread") => ({ mode, threadId })
+  const results = [status("Default"), status("Plan"), status("Default"), status("Plan", "wrong")]
+  client.codexStatus = async () => results.shift()
+  await client.ensureCodexDefaultMode(session, "thread")
+  await client.ensureCodexDefaultMode(session, "thread")
+  await assert.rejects(client.ensureCodexDefaultMode(session, "thread"), /thread changed/)
+  assert.deepEqual((await readFile(log, "utf8")).trim().split("\n").map(JSON.parse), [["send-keys", "-t", "%12", "BTab"]])
+})
+
 test("cycles the live OpenCode session until the requested primary agent is visible", async () => {
   const client = new SwitchAoe(["Tars-Plan · model", "Build · model"])
   await client.switchAgent("session-1", "build", { pollIntervalMs: 0 })

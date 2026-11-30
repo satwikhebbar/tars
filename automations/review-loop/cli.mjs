@@ -182,11 +182,15 @@ async function watch({ values, state, aoe = new AoeClient() }) {
   const coordinator = new ReviewLoopCoordinator({ aoe, state, pollPrFeedback: true, codeRabbitQueue, codeRabbitPollInterval })
   const processOnce = async () => {
     const results = await coordinator.processAll()
-    for (const result of results) console.log(watchLogLine(`${result.action}: ${result.id ?? result.event.handoff.metadata.id}`))
+    for (const result of results) console.log(watchLogLine(formatDispatchResult(result)))
   }
   await processOnce()
   if (values.once) return
   await waitForInterrupt(processOnce, interval)
+}
+
+function formatDispatchResult(result) {
+  return [result.action, result.id ?? result.event?.handoff?.metadata?.id, result.reason].filter(Boolean).join(": ")
 }
 
 async function register({ values, state, config }) {
@@ -449,7 +453,7 @@ async function resume({ values, state, diagnose = false }) {
     retryCompaction: values["retry-compaction"],
   })
   console.log(formatAnalysis(result.analysis))
-  if (result.action) console.log(`dispatched: ${result.action.action} ${result.action.event.handoff.metadata.id}`)
+  if (result.action) console.log(`dispatched: ${formatDispatchResult(result.action)}`)
 }
 
 async function selectPair(aoe, worktreePath, values, roles) {

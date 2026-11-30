@@ -301,9 +301,12 @@ export class StateStore {
    * together or roll back together, so recovery can never observe an event
    * journaled as dispatched without the lane state its dispatch recorded.
    */
-  dispatch(worktreePath, eventKey, lane, metadata) {
+  dispatch(worktreePath, eventKey, lane, metadata, { replaceCommand = false } = {}) {
     this.database.exec("BEGIN IMMEDIATE")
     try {
+      if (replaceCommand) {
+        this.database.prepare("DELETE FROM dispatched_events WHERE worktree_path = ? AND event_key = ? AND boundary_kind = 'command'").run(worktreePath, eventKey)
+      }
       this.markDispatched(worktreePath, eventKey, metadata)
       this.saveLane(lane)
       this.database.exec("COMMIT")

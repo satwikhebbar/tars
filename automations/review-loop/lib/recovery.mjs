@@ -105,6 +105,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
 
   if (lane.phase === "compacting" && lane.transitionHandoffPath) {
     if (!lane.transitionCompaction) return finish("ambiguous", "legacy compaction transition has no completion evidence; inspect the author session before reconciling")
+    if (lane.transitionCompaction.status === "dispatching") return finish("ambiguous", "implementation delivery outcome is uncertain; inspect the author session before reconciling")
     if (lane.transitionCompaction.status === "failed") return finish("ambiguous", `${lane.transitionCompaction.reason}; inspect the author session before reconciling`)
     const verdict = allHandoffs.map(classifyEvent).find((event) => event?.handoff.metadata.id === lane.planVerdictId && event.reviewKind === "plan")
     if (!verdict || !dispatched.has(verdict.key)) {
@@ -259,7 +260,7 @@ export async function resumeLane({ aoe, state, worktreePath, dispatch = false, u
       const verdict = events.find((event) => event.handoff.metadata.id === lane.planVerdictId && event.reviewKind === "plan")
       if (!verdict) throw new Error("Cannot locate the plan verdict for the compaction transition")
       state.resetCompactionTransition(worktreePath, verdict.key, { ...lane, state: "planning", phase: "planning", transitionHandoffPath: null, transitionWorkflowId: null, transitionRequestedAt: null, transitionCompaction: null })
-      const coordinator = new ReviewLoopCoordinator({ aoe, state, validateCommit })
+      const coordinator = new ReviewLoopCoordinator({ aoe, state, validateCommit, compactionEvidence })
       const result = await coordinator.dispatchLane(state.lane(worktreePath))
       return { analysis: await analyzeLane({ aoe, state, worktreePath }), action: result[0] ?? null }
     } finally {
