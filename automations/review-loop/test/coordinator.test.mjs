@@ -578,6 +578,10 @@ test("PR feedback waits for both roles' confirmed compactions before delivery", 
   fixture.aoe.codexCompactionStatus = "completed"
   assert.equal((await fixture.coordinator.processAll())[0].action, "sent:author:pr-feedback")
   assert.match(fixture.aoe.sent[1].message, /feedback.json/)
+  assert.match(fixture.aoe.sent[1].message, /supplied comments and review bodies without fetching them again/)
+  assert.match(fixture.aoe.sent[1].message, /Create or extend the thread checklist from this snapshot/)
+  assert.match(fixture.aoe.sent[1].message, /recover handoff metadata from this lane/)
+  assert.match(fixture.aoe.sent[1].message, /reopen: true and the checklist in its body/)
   assert.equal(fixture.state.hasDispatched(fixture.worktree, "review-1"), true)
   assert.equal(fixture.state.lane(fixture.worktree).state, "approved")
   fixture.state.close()

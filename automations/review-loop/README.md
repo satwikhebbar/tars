@@ -56,11 +56,19 @@ summary are outside this trigger. The manual `address-pr-feedback` workflow
 remains available for those cases.
 
 When the author is ready, TARS sends the PR URL, review summaries, and thread
-data in a local JSON snapshot. The author uses that input and the existing
-reviewer handoff before pushing any fixes. TARS records each delivered review
+data in a local JSON snapshot. The author uses the supplied batch without
+fetching the comments again, creates or extends its thread checklist, and
+recovers workflow metadata from the current lane's handoffs. Manual feedback
+requests without supplied comments use the PR's unresolved threads instead.
+The author includes the checklist in its follow-up handoff and obtains
+reviewer approval before pushing any fixes. TARS records each delivered review
 submission in SQLite, so a watcher restart does not repeat a successful
 dispatch and a later review can start another round. An uncertain delivery is
-held for inspection. Dispatch records track delivery to AoE.
+held for inspection. Dispatch records track delivery to AoE. After delivery,
+the lane remains `approved` until the author publishes an implementation
+response with `reopen: true`. The delivery record does not confirm completion
+of the fixes; an author that stops before publishing that response currently
+has no pending reopen handoff for `lane resume` to recover.
 
 ## Retry rate-limited CodeRabbit reviews
 

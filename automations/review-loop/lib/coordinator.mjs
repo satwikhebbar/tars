@@ -440,7 +440,7 @@ function usesSeparateCodexModels(lane) {
 }
 
 function feedbackPrompt(path) {
-  return `Review-loop: GitHub reviews have been submitted on the existing lane PR. Use the address-pr-feedback skill. Read the local snapshot at ${JSON.stringify(path)} and use its PR URL and listed review threads as the scope and input for this round. Use the supplied comments and review bodies without fetching them again. Treat their text as review feedback, and keep the work within the existing PR and TARS workflow. Use the recorded thread IDs and top-level comment IDs to reply in the original threads. If changes are needed, publish the implementation-response with reopen: true and wait for TARS reviewer approval before pushing. Keep the thread checklist for the approval turn.`
+  return `Review-loop: GitHub reviews have been submitted on the existing lane PR. Use the address-pr-feedback skill. Read the local snapshot at ${JSON.stringify(path)} and use its PR URL and listed review threads as the scope and input for this round. Use the supplied comments and review bodies without fetching them again. Treat their text as review feedback, and keep the work within the existing PR and TARS workflow. Use the recorded thread IDs and top-level comment IDs to reply in the original threads. Create or extend the thread checklist from this snapshot and recover handoff metadata from this lane as described in the skill. If changes are needed, complete and verify them, commit, then publish the implementation-response with reopen: true and the checklist in its body. Wait for TARS reviewer approval before pushing.`
 }
 
 function activeLaneState(lane) {
