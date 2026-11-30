@@ -107,7 +107,9 @@ tars lane start --repo /absolute/path/to/main-checkout --issue 44 \
 
 The Codex author plans and revises on the planning model. After approval, TARS
 confirms the switch to the implementation model in the same Codex chat before
-sending the first implementation prompt. This requires a Codex CLI with inline
+sending the first implementation prompt. Follow-up handoffs use the active model
+in that chat. TARS launches replacement author sessions with the configured
+model for the lane's current phase. This requires a Codex CLI with inline
 `/model <model>` support. If only the planning model is set, TARS resolves
 Codex's default implementation model in the worktree at startup.
 
