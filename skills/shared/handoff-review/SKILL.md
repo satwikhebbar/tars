@@ -25,6 +25,16 @@ target, or assigned iteration.
 
 ### Implementation response
 
+Use the target repository's live-test selection guide to assess the submitted
+diff when a guide is available (in Kipp, see `docs/live-test-selection.md`).
+Run the scenarios that cover the affected behavior. Under `## Verification`,
+record the affected behavior, selected scenario, exact command, tested commit
+SHA, and result for each check. Use `Passed`, `Failed`, `Blocked`, or
+`Not applicable`. Confirm from the test output that the selected scenario
+actually ran before recording `Passed`. For `Blocked`, give the reason and any
+available deterministic test evidence. Use `Not applicable` when the diff calls
+for no live check. Mark fields that do not apply to a result accordingly.
+
 ```markdown
 ---
 id: issue-<number>-implementation-<round>
