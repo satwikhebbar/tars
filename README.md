@@ -136,8 +136,7 @@ retaining TARS plan-review handoffs.
 ## Start using TARS
 
 Run one long-lived watcher from the TARS checkout. It serves every registered
-lane and prints only dispatched handoff events, so quiet output means no new
-handoff needed delivery.
+lane, dispatching handoffs and monitoring eligible pull requests.
 
 ```bash
 tars watch
@@ -268,7 +267,7 @@ flowchart TD
   end
 
   subgraph pr_feedback["Existing PR feedback"]
-    feedback["Ask the author to use address-pr-feedback"] --> follow_up["Author commits a marked follow-up handoff"]
+    feedback["Watcher detects eligible feedback, or operator asks author"] --> follow_up["Author commits a marked follow-up handoff"]
     follow_up --> reopen["TARS reopens the approved lane for reviewer review"]
     reopen --> feedback_review["Reviewer reviews the follow-up"]
     feedback_review -->|"Changes requested"| feedback_revise["Author repairs and commits"]
@@ -294,11 +293,22 @@ TARS stores the current
 iteration per worktree, so multiple plan-first and direct-build lanes can
 advance concurrently without crossing handoffs.
 
-Start `tars watch` to have the shared watcher wake the lane's
-author when it finds newly submitted inline review feedback on an approved
-lane's PR. You can also ask the author session to use `address-pr-feedback`
-directly. Both paths use the existing lane and PR. See the polling scope and
-setup in [Pick up submitted PR reviews](automations/review-loop/README.md#pick-up-submitted-pr-reviews).
+The shared watcher checks approved lanes every 15 minutes for unresolved inline
+threads in submitted reviews on open, non-draft PRs. It sends eligible feedback
+to the author for a follow-up through the existing review loop. Both AoE
+sessions must be running, and `gh` must be authenticated. Automatic feedback
+handling supports Codex and OpenCode roles; you can also ask the author to use
+`address-pr-feedback` directly. The watcher also detects merged PRs and asks the
+author to close the issue, and sends confirmed merge conflicts through the
+review loop after eligible review threads are resolved. See the [polling scope
+and setup](automations/review-loop/README.md#pick-up-submitted-pr-reviews) for
+eligibility and recovery details.
+
+The watcher also queues retries for rate-limited CodeRabbit reviews on eligible
+lane PRs. After CodeRabbit's reported wait, it posts `@coderabbitai review`,
+with a default limit of one request per rolling hour across the shared TARS
+state. See [CodeRabbit retries](automations/review-loop/README.md#retry-rate-limited-coderabbit-reviews)
+for eligibility and configuration.
 
 ## Day-to-day lane commands
 
