@@ -120,6 +120,17 @@ test("a non-OpenCode author starts approved plan work without an OpenCode compac
   fixture.state.close()
 })
 
+test("a pending human decision prevents an approved reviewer verdict from starting implementation", async (t) => {
+  const fixture = await laneFixture({ authorHarness: "claude" })
+  t.after(() => fixture.state.close())
+  fixture.state.saveHumanPlanReview(fixture.worktree, { status: "pending", verdictId: "plan-verdict" })
+  await writeWorkflowHandoff(fixture.worktree, "inbox/plan-verdict.md", `id: plan-verdict\ntype: plan-review-verdict\ncreated_by: reviewer\nworkflow_id: 45\nround: 1\noutcome: approved\niteration_count: 1\nreview_budget: 1`)
+  assert.equal((await fixture.coordinator.processAll())[0].action, "awaiting-human-plan-review")
+  assert.equal(fixture.aoe.sent.length, 0)
+  const restarted = new ReviewLoopCoordinator({ aoe: fixture.aoe, state: fixture.state, validateCommit: async () => [] })
+  assert.equal((await restarted.processAll())[0].action, "awaiting-human-plan-review")
+})
+
 test("Codex switches models only on plan approval and waits for confirmation", async (t) => {
   const { worktree, state, aoe, coordinator } = await laneFixture({ authorHarness: "codex" })
   t.after(() => state.close())

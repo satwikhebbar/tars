@@ -2,6 +2,11 @@
   "name": "tars-review-loop",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test test/*.test.mjs" },
-  "dependencies": { "js-tiktoken": "1.0.21" }
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "js-tiktoken": "1.0.21",
+    "yaml": "2.9.1"
+  }
 }

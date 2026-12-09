@@ -18,9 +18,10 @@ paths. Read current-lane handoffs only when determining a later round, response
 target, or assigned iteration.
 
 - After committing verified code, write an implementation-response draft outside `.agent-handoff/` and omit `head_commit`. Run `tars handoff publish --file <draft-path>` from the lane worktree. The command inserts the full SHA from Git HEAD, validates, and atomically publishes to `.agent-handoff/inbox/<id>.md`; success prints the published path. Use a new id for a later response.
-- Publish plan handoffs as Markdown in `.agent-handoff/inbox/` after committing the plan. The coordinator reads Markdown frontmatter; use the matching template below rather than a JSON file.
+- After committing a plan, draft its plan-review handoff outside `.agent-handoff/` and run `tars handoff publish --file <draft-path>` from the lane worktree. The command binds the request to the committed plan and publishes it atomically.
 - Set `created_by: author`; preserve `workflow_id`, increment `round`, and copy any assigned `iteration`. Before publishing, run `tars handoff validate --path <handoff-file>` and correct every reported error.
 - When changes are requested, consume the reviewer handoff, make and verify the requested change, commit, then publish the next author response.
+- During implementation, if a newly discovered change matches a supplied criterion and was not covered by the approved plan, use `tars lane halt-for-human` as instructed by TARS and wait for manual intervention.
 - For feedback on an already-approved pull request, include `reopen: true` in the implementation response. It reopens the lane and routes the response to the reviewer.
 
 ### Implementation response
@@ -58,6 +59,8 @@ cleanup: archive
 
 ### Plan review
 
+Assess the criteria supplied by TARS in the plan's Human Review Impact section. Put matched criterion names in the `human_review_criteria` list. When TARS asks for the iteration schedule in the plan, copy the approved schedule and budget, commit and push, and set `schedule_for` to the specified verdict id in the new handoff. Include the recorded human feedback verbatim and explain the resulting changes in each handoff for that feedback round. Wait for the reviewer and, when requested, the human before implementation.
+
 ```markdown
 ---
 id: issue-<number>-plan-review-<round>
@@ -68,6 +71,10 @@ workflow_id: <workflow-id>
 round: <round>
 target:
   - plans/<plan-file>.md
+# If criteria match, include their names:
+human_review_criteria:
+  - database
+# When requested by TARS, include schedule_for: <verdict-id>.
 cleanup: archive
 ---
 
@@ -80,6 +87,8 @@ cleanup: archive
 - Set `created_by: reviewer`, copy `workflow_id`, `round`, `iteration` when supplied, and set `responds_to` to the request id. Before publishing, run `tars handoff validate --path <handoff-file>` and correct every reported error.
 - Use outcome `approved`, `changes_requested`, or `blocked`. An approved plan must include positive `iteration_count`, a numbered implementation-iterations schedule, and the review budget the implementation may consume: either `review_budget <total including PR reserve>` or `review_budget_per_iteration <allowance>`. Allow at least three `changes_requested` retries per iteration, plus three reserved for PR feedback. TARS enforces this minimum and protects the PR reserve until the lane enters PR feedback. The initial submission and approvals consume no retries.
 - Review only the requested plan or immutable commit. Do not edit implementation files.
+- For a plan, assess the supplied human-review criteria independently and include matched names in `human_review_criteria` on the verdict, including matches missed by the author. If the request has `schedule_for`, verify that the complete iteration schedule and budget are in the plan before approving.
+- During implementation, if a newly discovered change matches a supplied criterion and was not covered by the approved plan, use `tars lane halt-for-human` as instructed by TARS and wait for manual intervention.
 
 ### Code review method
 

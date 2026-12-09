@@ -77,7 +77,7 @@ export function setLaneLimits({ state, worktreePath, maxRounds, reviewBudget, re
 }
 
 /** Creates one AoE-managed implementation worktree and its reviewer session. */
-export async function startLane({ aoe, state, repoPath, issue, branch, worktreeName, maxRounds, openingPrompt, planning, planningSource, planningReason, authorModel, reviewerModel, planModel, roles, provision, validateModels = assertLaneModels, resolveCodexDefaultModel = readCodexDefaultModel, investigationCapture = false, captureRuntime, captureHome }) {
+export async function startLane({ aoe, state, repoPath, issue, branch, worktreeName, maxRounds, openingPrompt, planning, planningSource, planningReason, authorModel, reviewerModel, planModel, roles, provision, validateModels = assertLaneModels, resolveCodexDefaultModel = readCodexDefaultModel, investigationCapture = false, captureRuntime, captureHome, humanReviewCriteria }) {
   roles ??= { author: { key: "opencode", tool: "opencode" }, reviewer: { key: "codex", tool: "codex" } }
   const openCodePlanning = planning === "required" && roles.author.key === "opencode"
   const codexPlanningModel = planning === "required" && roles.author.key === "codex" ? planModel : undefined
@@ -155,6 +155,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       authorEvidence: capture?.roles.author ?? authorNative,
       reviewerEvidence: capture?.roles.reviewer ?? reviewerNative,
     })
+    if (humanReviewCriteria) state.saveHumanReviewSettings(worktreePath, { criteria: humanReviewCriteria, matched: [] })
     if (issue.url) state.bindLaneIssue?.(worktreePath, issueKey(issue.url))
     registered = true
     const opening = capture ? markedDispatch(openingPrompt) : { message: openingPrompt, id: null }

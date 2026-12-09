@@ -28,6 +28,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
   const allHandoffs = await readAllHandoffs(worktreePath)
   const events = handoffs.map(classifyEvent).filter(Boolean).sort(compareEvents)
   const dispatched = state.dispatchedEvents(worktreePath)
+  const laneLimit = (event, options = {}) => laneLimitViolation(lane, event, { ...options, roundBase: state.humanReviewSettings(worktreePath)?.roundBase ?? 0 })
   const sessions = await aoe.listSessions()
   const runtime = await aoe.runtimeSessions({ includeDead: true })
   const author = sessionInfo(lane.worktreePath, sessions, runtime, lane.authorSessionId, lane.authorTool)
@@ -50,6 +51,15 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
     return analysis
   }
 
+  if (lane.state === "human_review_intervention") {
+    const intervention = state.humanReviewSettings(worktreePath)?.intervention
+    return finish("blocked", `manual human intervention required${intervention ? ` for ${intervention.criterion}: ${intervention.reason}` : ""}; inspect the lane before taking further action`)
+  }
+  const humanReview = state.humanPlanReview(worktreePath)
+  if (humanReview?.status === "pending") {
+    return finish("blocked", `awaiting human review of ${humanReview.evidence.commit}; notification: ${humanReview.notification?.status ?? "not sent"}`)
+  }
+
   if (lane.state === "invalid_handoff") {
     return finish("blocked", "lane holds an invalid handoff; remove or fix it in the queue before resuming")
   }
@@ -58,9 +68,9 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
     if (blocker) {
       return finish("blocked", `reviewer reported a blocker in ${blocker.handoff.path}; resolve that blocker, then explicitly unblock with lane set-max-rounds --resume (include the desired limits)`)
     }
-    const limited = events.find((event) => !dispatched.has(event.key) && matchesCurrentIteration(lane, event) && laneLimitViolation(lane, event))
+    const limited = events.find((event) => !dispatched.has(event.key) && matchesCurrentIteration(lane, event) && laneLimit(event))
     if (limited) {
-      const limit = laneLimitViolation(lane, limited)
+      const limit = laneLimit(limited)
       return finish("blocked", `${limited.key} exceeds ${limit === "review_budget" ? `review budget ${lane.reviewBudget} (consumed ${lane.reviewBudgetConsumed ?? 0}; PR reserve ${lane.prReviewReserve ?? 0})` : `max_rounds ${lane.maxRounds}`}; raise that limit with lane set-max-rounds --resume`)
     }
     const waiting = events.filter((event) => !dispatched.has(event.key) && matchesCurrentIteration(lane, event))
@@ -123,10 +133,10 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
   }
 
   const overLimit = events.filter(
-    (event) => !dispatched.has(event.key) && laneLimitViolation(lane, event) && matchesCurrentIteration(lane, event),
+    (event) => !dispatched.has(event.key) && laneLimit(event) && matchesCurrentIteration(lane, event),
   )
   if (overLimit.length) {
-    const violation = laneLimitViolation(lane, overLimit[0])
+    const violation = laneLimit(overLimit[0])
     const detail =
       violation === "review_budget"
         ? `review budget ${lane.reviewBudget} (consumed ${lane.reviewBudgetConsumed ?? 0}; PR reserve ${lane.prReviewReserve ?? 0})`
@@ -139,7 +149,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
       !dispatched.has(event.key) &&
       !(lane.state === "approved" && !event.reopensLane) &&
       matchesCurrentIteration(lane, event) &&
-      !laneLimitViolation(lane, event),
+      !laneLimit(event),
   )
   analysis.pending = pending
 
@@ -169,7 +179,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
       // Terminal blockers are recorded decisions, not prompts awaiting an agent.
       event.outcome !== "blocked" &&
       matchesCurrentIteration(lane, event) &&
-      !laneLimitViolation(lane, event, { alreadyConsumed: true }) &&
+      !laneLimit(event, { alreadyConsumed: true }) &&
       !hasAdvancement(allHandoffs, event),
   )
   analysis.unconfirmed = unconfirmed

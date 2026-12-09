@@ -184,6 +184,25 @@ For an OpenCode author with `planning: required`, TARS launches the `tars-plan` 
 
 For `planning: not_required`, TARS follows the original direct Build → code-review loop. The command prints the created worktree and both session IDs, then sends the appropriate opening issue prompt. It does not start another polling loop.
 
+### Human plan review
+
+New lanes assess database schema and data lifecycle changes, and changes to user-facing behavior or workflows, for human review. Add named criteria in the repository's `.tars/human-review.yaml`:
+
+```yaml
+criteria:
+  payments-api: Any update to the interface of a payments API endpoint.
+```
+
+TARS snapshots these criteria when the lane starts. The author describes their impact in the plan and either author or reviewer can flag a criterion. The reviewer first approves the plan and proposes its iteration schedule; the author adds that schedule and budget to the plan, commits and pushes it, and the reviewer checks the complete plan again. TARS then comments on the lane's issue, mentioning the GitHub CLI's authenticated account and linking to the exact pushed commit. GitHub notification settings and self-mention behavior determine whether a notification is delivered.
+
+Discuss feedback or explicit approval with the lane author. The author records approval with a relevant verbatim excerpt (up to 280 characters) and the message timestamp when available. TARS checks the plan commit and reviewer verdict before implementation. Feedback is recorded and included in the next handoff; the revised plan goes through reviewer approval and human review again. Each human feedback round gets a fresh plan-review retry allowance. The fallback command is:
+
+```sh
+tars lane approve-plan --issue <number> --plan-commit <sha> --verdict-id <id> --excerpt 'I approve this plan' --timestamp <ISO-time>
+```
+
+Omit `--timestamp` if unavailable; TARS records the time of entry instead. `tars lane plan-feedback` records feedback using the same lane, commit and verdict selectors. If notification delivery is uncertain, TARS holds the lane; inspect the issue and lane state before taking action. `tars lane diagnose` reports pending review or an implementation-time stop. During implementation, an agent discovering an unplanned matching change uses `tars lane halt-for-human` and stops for manual intervention. The criteria are judgments made by the agents, not deterministic detection of all affected changes.
+
 ### Investigate a lane
 
 For a newly launched lane with Codex/OpenCode in both roles, add

@@ -77,6 +77,10 @@ export class StateStore {
         worktree_path TEXT PRIMARY KEY,
         review_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS human_review_settings (
+        worktree_path TEXT PRIMARY KEY,
+        settings_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS coderabbit_review_requests (
         pr_url TEXT NOT NULL,
         head_sha TEXT NOT NULL,
@@ -234,7 +238,30 @@ export class StateStore {
   deleteLane(worktreePath) {
     this.database.prepare("DELETE FROM lane_issues WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_plan_reviews WHERE worktree_path = ?").run(worktreePath)
+    this.database.prepare("DELETE FROM human_review_settings WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lanes WHERE worktree_path = ?").run(worktreePath)
+  }
+
+  humanReviewSettings(worktreePath) {
+    const row = this.database.prepare("SELECT settings_json FROM human_review_settings WHERE worktree_path = ?").get(worktreePath)
+    return row ? JSON.parse(row.settings_json) : null
+  }
+
+  saveHumanReviewSettings(worktreePath, settings) {
+    if (!this.lane(worktreePath)) throw new Error(`No registered lane for ${worktreePath}.`)
+    this.database.prepare("INSERT INTO human_review_settings (worktree_path, settings_json) VALUES (?, ?) ON CONFLICT(worktree_path) DO UPDATE SET settings_json = excluded.settings_json").run(worktreePath, JSON.stringify(settings))
+  }
+
+  haltForHuman(worktreePath, lane, settings) {
+    this.database.exec("BEGIN IMMEDIATE")
+    try {
+      this.saveHumanReviewSettings(worktreePath, settings)
+      this.saveLane({ ...lane, state: "human_review_intervention" })
+      this.database.exec("COMMIT")
+    } catch (error) {
+      this.database.exec("ROLLBACK")
+      throw error
+    }
   }
 
   humanPlanReview(worktreePath) {
@@ -251,6 +278,19 @@ export class StateStore {
   replaceHumanPlanReview(worktreePath, expected, review) {
     return this.database.prepare("UPDATE human_plan_reviews SET review_json = ? WHERE worktree_path = ? AND review_json = ?")
       .run(JSON.stringify(review), worktreePath, JSON.stringify(expected)).changes === 1
+  }
+
+  recordHumanPlanFeedback(worktreePath, expected, review, settings) {
+    this.database.exec("BEGIN IMMEDIATE")
+    try {
+      if (!this.replaceHumanPlanReview(worktreePath, expected, review)) throw new Error("Human review changed while recording feedback")
+      this.saveHumanReviewSettings(worktreePath, settings)
+      this.markDispatched(worktreePath, `plan-verdict:${review.verdictId}:approved`, { boundaryKind: "human-feedback" })
+      this.database.exec("COMMIT")
+    } catch (error) {
+      this.database.exec("ROLLBACK")
+      throw error
+    }
   }
 
   bindLaneIssue(worktreePath, issueUrl) {

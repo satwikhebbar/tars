@@ -1,4 +1,4 @@
-import { access, readdir } from "node:fs/promises"
+import { access, readdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { isWorkflowHandoff, isWorkflowHandoffCandidate, readHandoff, validateWorkflowHandoff } from "./handoff.mjs"
 import { markedDispatch } from "./investigation-dispatch.mjs"
@@ -6,6 +6,9 @@ import { PR_FEEDBACK_INTERVAL_MS, readPrFeedback, snapshotPrFeedback } from "./p
 import { validateHandoffCommit } from "./handoff-publish.mjs"
 import { readOpenCodeCompactions } from "./opencode-compaction.mjs"
 import { readCodexCompactions } from "./codex-compaction.mjs"
+import { humanPlanReviewIsCurrent, requestHumanPlanReview } from "./human-plan-review.mjs"
+import { capturePlanEvidence, samePlanEvidence } from "./plan-evidence.mjs"
+import { sendHumanReviewNotification } from "./human-review-notification.mjs"
 
 const HANDOFF_DIRECTORIES = ["inbox", "done"]
 export const ACTIVE_STATES = new Set(["idle", "waiting"])
@@ -33,9 +36,10 @@ export function startClaimRenewal(renew, intervalMs = CLAIM_RENEW_MS) {
 
 /** Coordinates one persisted author/reviewer pair per worktree through durable handoff files. */
 export class ReviewLoopCoordinator {
-  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit, compactionEvidence = { readOpenCodeCompactions, readCodexCompactions }, readFeedback = readPrFeedback, snapshotFeedback = snapshotPrFeedback }) {
+  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit, compactionEvidence = { readOpenCodeCompactions, readCodexCompactions }, readFeedback = readPrFeedback, snapshotFeedback = snapshotPrFeedback, notifyHumanReview = sendHumanReviewNotification }) {
     this.aoe = aoe
     this.state = state
+    this.notifyHumanReview = notifyHumanReview
     this.validateCommit = validateCommit
     this.compactionEvidence = compactionEvidence
     this.pollPrFeedback = pollPrFeedback
@@ -84,7 +88,7 @@ export class ReviewLoopCoordinator {
 
   /** The unclaimed dispatch body; callers must hold the lane's dispatch claim. */
   async dispatchLane(lane) {
-    if (lane.state === "blocked") return []
+    if (["blocked", "human_review_intervention"].includes(lane.state)) return []
     if (lane.phase === "feedback_compacting") return this.advanceFeedbackCompaction(lane)
     const { handoffs, invalidHandoffs } = await handoffsFor(lane.worktreePath)
     const events = handoffs.map(classifyEvent).filter(Boolean).sort(compareEvents)
@@ -148,7 +152,20 @@ export class ReviewLoopCoordinator {
       if (this.state.hasDispatched(lane.worktreePath, event.key)) continue
       if (lane.state === "approved" && !event.reopensLane) continue
       if (!matchesCurrentIteration(lane, event)) continue
-      const limitViolation = laneLimitViolation(lane, event)
+      const humanSettings = this.state.humanReviewSettings(lane.worktreePath)
+      if (humanSettings && event.reviewKind === "plan") {
+        const declared = event.handoff.metadata.human_review_criteria
+        if (declared !== undefined && (!Array.isArray(declared) || declared.some(name => typeof name !== "string" || !Object.hasOwn(humanSettings.criteria, name)))) {
+          this.state.saveLane({ ...lane, state: "invalid_handoff", invalidResumeState: lane.state, invalidResumePhase: lane.phase })
+          return [{ event, action: "invalid-handoff: unknown human review criteria" }]
+        }
+        const matched = [...new Set([...(humanSettings.matched ?? []), ...(declared ?? [])])]
+        if (matched.length !== (humanSettings.matched ?? []).length) {
+          humanSettings.matched = matched
+          this.state.saveHumanReviewSettings(lane.worktreePath, humanSettings)
+        }
+      }
+      const limitViolation = laneLimitViolation(lane, event, { roundBase: humanSettings?.roundBase ?? 0 })
       if (limitViolation) {
         this.state.saveLane({ ...lane, state: "blocked" })
         results.push({ event, action: "blocked", reason: limitViolation })
@@ -181,7 +198,87 @@ export class ReviewLoopCoordinator {
       }
       const sessionId = event.destination === "reviewer" ? lane.reviewerSessionId : lane.authorSessionId
       if (!ACTIVE_STATES.has(String(runtimes.get(sessionId)?.state).toLowerCase())) continue
+      if (humanSettings && event.destination === "reviewer" && event.reviewKind === "plan") {
+        try {
+          if (!Array.isArray(event.handoff.metadata.target) || event.handoff.metadata.target.length !== 1) throw new Error("plan request must name one target")
+          const evidence = await capturePlanEvidence({ worktreePath: lane.worktreePath, planPath: event.handoff.metadata.target[0], verdictPath: event.handoff.path })
+          if (evidence.commit !== event.handoff.metadata.head_commit) throw new Error("plan request commit is stale")
+          const previous = this.state.humanPlanReview(lane.worktreePath)
+          if (previous?.status === "changes_requested" && !(await readFile(event.handoff.path, "utf8")).includes(previous.feedback.text)) throw new Error("plan handoff must include the recorded human feedback")
+          humanSettings.requests ??= {}
+          humanSettings.requests[event.handoff.metadata.id] = evidence
+          this.state.saveHumanReviewSettings(lane.worktreePath, humanSettings)
+        } catch (error) {
+          results.push({ event, action: "invalid-plan-evidence", reason: error.message })
+          break
+        }
+      }
       if (event.destination === "author" && event.reviewKind === "plan" && event.outcome === "approved") {
+        const priorHumanReview = this.state.humanPlanReview(lane.worktreePath)
+        if (humanSettings?.matched?.length && (!priorHumanReview || priorHumanReview.status === "changes_requested")) {
+          const request = handoffs.find(h => h.metadata.id === event.handoff.metadata.responds_to && h.metadata.type === "plan-review")
+          if (!request) {
+            results.push({ event, action: "awaiting-valid-plan-request" })
+            break
+          }
+          try {
+            const reviewed = humanSettings.requests?.[request.metadata.id]
+            const current = await capturePlanEvidence({ worktreePath: lane.worktreePath, planPath: request.metadata.target[0], verdictPath: request.path })
+            if (!samePlanEvidence(reviewed, current)) throw new Error("plan request changed after reviewer dispatch")
+          } catch (error) {
+            results.push({ event, action: "invalid-human-review-evidence", reason: error.message })
+            break
+          }
+          if (!humanSettings.scheduleSourceVerdictId) {
+            humanSettings.scheduleSourceVerdictId = event.handoff.metadata.id
+            humanSettings.roundBase = event.round
+            this.state.saveHumanReviewSettings(lane.worktreePath, humanSettings)
+            const prompt = `Review-loop: the plan requires human review. Read reviewer verdict ${event.handoff.path}; update the plan to include its complete implementation iteration schedule and budget, commit and push the plan branch. Publish a new plan-review handoff using tars handoff publish, round ${event.round + 1}, workflow_id ${event.handoff.metadata.workflow_id}, with schedule_for: ${event.handoff.metadata.id}. Include the matched human_review_criteria list.${priorHumanReview?.feedback ? ` Include this exact human feedback and explain how the plan addresses it: ${priorHumanReview.feedback.text}` : ""} The reviewer must review the complete updated plan before the human is asked. Do not implement yet.`
+            const dispatchId = await this.sendAuthorPrompt(lane, sessionId, prompt)
+            this.state.dispatch(lane.worktreePath, event.key, { ...lane, state: "planning" }, { dispatchId, destinationRole: "author" })
+            results.push({ event, action: "sent:author:include-schedule" })
+            break
+          }
+          if (request.metadata.schedule_for !== humanSettings.scheduleSourceVerdictId) {
+            results.push({ event, action: "awaiting-reviewed-schedule" })
+            break
+          }
+          try {
+            await requestHumanPlanReview({ state: this.state, worktreePath: lane.worktreePath, requestPath: request.path, verdictPath: event.handoff.path, criteria: humanSettings.matched })
+          } catch (error) {
+            results.push({ event, action: "invalid-human-review-evidence", reason: error.message })
+            break
+          }
+        }
+        // A review record is sticky: never release a different or changed plan
+        // merely because an earlier version received approval.
+        let humanReview = this.state.humanPlanReview(lane.worktreePath)
+        if (humanSettings && humanReview?.status === "pending" && !humanReview.notification) {
+          const sending = { ...humanReview, notification: { status: "sending", startedAt: new Date().toISOString() } }
+          if (!this.state.replaceHumanPlanReview(lane.worktreePath, humanReview, sending)) break
+          try {
+            const result = await this.notifyHumanReview({ worktreePath: lane.worktreePath, issueUrl: this.state.laneIssue(lane.worktreePath), review: sending })
+            const sent = { ...sending, notification: { status: "sent", planUrl: result.planUrl, sentAt: new Date().toISOString() } }
+            if (!this.state.replaceHumanPlanReview(lane.worktreePath, sending, sent)) throw new Error("review changed during notification")
+            humanReview = sent
+          } catch (error) {
+            this.state.replaceHumanPlanReview(lane.worktreePath, sending, { ...sending, notification: { status: "uncertain", reason: error.message } })
+            results.push({ event, action: "human-review-notification-uncertain", reason: error.message })
+            break
+          }
+        }
+        if (humanSettings && humanReview?.status === "pending" && humanReview.notification?.status === "sent") {
+          const key = `human-review-prompt:${humanReview.verdictId}`
+          if (!this.state.hasDispatched(lane.worktreePath, key)) {
+            const prompt = `Review-loop: human approval is required for the reviewed plan at ${humanReview.notification.planUrl}. Wait for the user's explicit approval or feedback here. For approval, capture a short verbatim excerpt containing the approval (at most 280 characters) and the message timestamp if available, then run tars lane approve-plan --worktree ${JSON.stringify(lane.worktreePath)} --plan-commit ${humanReview.evidence.commit} --verdict-id ${humanReview.verdictId} --excerpt <verbatim-excerpt> [--timestamp <ISO-time>]. Do not infer approval. For feedback, run tars lane plan-feedback with the same worktree, plan commit and verdict id and --feedback containing the human's feedback, then revise and commit the plan. Include that exact feedback and an explanation of the revision in every new plan-review handoff for this feedback round; publish with tars handoff publish and increment the round. Wait for reviewer approval before another human review. Do not implement yet.`
+            const dispatchId = await this.sendAuthorPrompt(lane, sessionId, prompt)
+            this.state.markDispatched(lane.worktreePath, key, { dispatchId, destinationRole: "author" })
+          }
+        }
+        if (humanReview && !await humanPlanReviewIsCurrent({ state: this.state, worktreePath: lane.worktreePath, verdictId: event.handoff.metadata.id })) {
+          results.push({ event, action: "awaiting-human-plan-review" })
+          break
+        }
         const harness = lane.authorHarness
         if (harness !== "opencode" && harness !== "codex") {
           const building = { ...lane, state: "implementing", phase: "building", planVerdictPath: event.handoff.path, planVerdictId: event.handoff.metadata.id, iterationCount: iterationCountFor(event.handoff.metadata), currentIteration: 1, prReviewReserve: 3, reviewBudget: reviewBudgetFor(event.handoff.metadata) }
@@ -234,8 +331,8 @@ export class ReviewLoopCoordinator {
         event.outcome === "changes_requested" &&
         Number.isInteger(lane.reviewBudget)
       const dispatchId = event.destination === "author"
-        ? await this.sendAuthorPrompt(lane, sessionId, authorPrompt(lane, event))
-        : await this.sendPrompt(lane, sessionId, authorPrompt(lane, event))
+        ? await this.sendAuthorPrompt(lane, sessionId, `${authorPrompt(lane, event)}${humanSettings && event.reviewKind === "plan" && humanSettings.scheduleSourceVerdictId ? ` Preserve schedule_for: ${humanSettings.scheduleSourceVerdictId} in the next plan-review handoff and ensure the complete schedule and budget remain in the plan.` : ""}${humanSettings && event.reviewKind === "plan" && this.state.humanPlanReview(lane.worktreePath)?.feedback ? ` Include the recorded human feedback verbatim in the handoff: ${this.state.humanPlanReview(lane.worktreePath).feedback.text}` : ""}`)
+        : await this.sendPrompt(lane, sessionId, `${authorPrompt(lane, event)}${humanSettings && event.reviewKind === "plan" ? `\n\nAssess these human-review criteria: ${JSON.stringify(humanSettings.criteria)}. Check the plan's Human Review Impact section and include every matched criterion in a YAML block list named human_review_criteria in your verdict, including any the author missed; omit the field if none match. If schedule_for is present in the request, approve only when the complete iteration schedule and budget in your verdict match those in the plan; otherwise request changes to the plan.` : ""}`)
       this.state.dispatch(lane.worktreePath, event.key, {
         ...lane,
         state: event.destination === "reviewer" ? "reviewing" : event.reviewKind === "plan" ? "planning" : "implementing",
@@ -401,6 +498,9 @@ export class ReviewLoopCoordinator {
       this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "failed", reason, deliveryUncertain } })
       return { event: verdict, action: deliveryUncertain ? "implementation delivery uncertain" : "compaction failed", reason }
     }
+    if (this.state.humanPlanReview(lane.worktreePath) && !await humanPlanReviewIsCurrent({ state: this.state, worktreePath: lane.worktreePath, verdictId: planVerdict.metadata.id })) {
+      return fail("human plan approval is missing or no longer matches the plan and verdict")
+    }
     if (operation.status === "dispatching") return fail("implementation delivery outcome is uncertain; inspect the author session", true)
     const harness = operation.harness ?? "opencode"
     if (harness !== lane.authorHarness || operation.aoeSessionId !== lane.authorSessionId) return fail("author session changed during compaction")
@@ -437,7 +537,7 @@ export class ReviewLoopCoordinator {
     this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "dispatching" } })
     try {
       const dispatchId = await this.sendPrompt(
-        lane,
+        building,
         lane.authorSessionId,
         iterationPrompt(lane, lane.transitionWorkflowId, planVerdictPath, lane.currentIteration, planVerdict.metadata.round + 1),
         harness === "codex" ? { noRevive: true } : undefined,
@@ -455,6 +555,10 @@ export class ReviewLoopCoordinator {
   }
 
   async sendPrompt(lane, sessionId, prompt, options) {
+    const settings = this.state.humanReviewSettings(lane.worktreePath)
+    if (settings && ["building", "post_pr_feedback"].includes(lane.phase)) {
+      prompt += `\n\nImplementation-time human-review criteria: ${JSON.stringify(settings.criteria)}. If you discover an intended change matches a criterion that was not covered by the approved plan, stop before making or approving that change. Run tars lane halt-for-human --worktree ${JSON.stringify(lane.worktreePath)} --criterion <name> --reason <explanation>, then report the discovery to the user and wait for manual intervention. Do not switch back to planning automatically.`
+    }
     const delivery = lane.investigationCapture === "capture" ? markedDispatch(prompt) : { message: prompt, id: null }
     await this.aoe.send(sessionId, delivery.message, options)
     return delivery.id
@@ -616,10 +720,10 @@ export function compareEvents(left, right) {
  * that its own dispatch consumed, so a last-budgeted retry stays a candidate
  * for stale re-delivery rather than being misreported as blocked.
  */
-export function laneLimitViolation(lane, event, { alreadyConsumed = false } = {}) {
+export function laneLimitViolation(lane, event, { alreadyConsumed = false, roundBase = 0 } = {}) {
   if (event.outcome === "blocked") return null
   if (event.reviewKind === "plan" || (lane.planning === "required" && !lane.planVerdictId)) {
-    return event.round > lane.maxRounds ? "max_rounds" : null
+    return event.round - roundBase > lane.maxRounds ? "max_rounds" : null
   }
   if (event.reviewKind !== "code") return null
   if (event.outcome === "changes_requested") {

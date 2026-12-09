@@ -11,6 +11,20 @@ import { StateStore } from "../lib/state.mjs"
 const execFileAsync = promisify(execFile)
 const cliPath = fileURLToPath(new URL("../cli.mjs", import.meta.url))
 
+test("implementation discovery stops the lane durably and recovery reports the reason", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "tars-human-stop-")))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const statePath = join(root, "state.sqlite")
+  const state = new StateStore(statePath); await state.open()
+  state.saveLane({ worktreePath: root, authorSessionId: "author", reviewerSessionId: "reviewer", state: "implementing", phase: "building", maxRounds: 5 })
+  state.saveHumanReviewSettings(root, { criteria: { database: "schema changes" }, matched: [] })
+  const args = [cliPath, "lane", "halt-for-human", "--worktree", root, "--state", statePath, "--criterion", "database", "--reason", "Migration discovered"]
+  assert.match((await execFileAsync(process.execPath, args)).stdout, /stopped for human/)
+  assert.equal(state.lane(root).state, "human_review_intervention")
+  assert.equal(state.humanReviewSettings(root).intervention.reason, "Migration discovered")
+  state.close()
+})
+
 test("plain lane resume unblocks and dispatches while lane diagnose is read-only", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "tars-cli-resume-"))
   t.after(() => rm(root, { recursive: true, force: true }))

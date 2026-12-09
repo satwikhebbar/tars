@@ -45,12 +45,13 @@ environment where AoE launches agent sessions:
 ## One-time setup
 
 Clone TARS, then install the default TARS skills and portable controller command
-for fresh agent sessions with one command:
+for fresh agent sessions:
 
 ```bash
 git clone https://github.com/satwikhebbar/tars.git
 cd tars
 
+npm ci --prefix automations/review-loop
 node setup.mjs
 ```
 
@@ -155,6 +156,8 @@ tars lane start \
   --author opencode --reviewer codex \
   --planning auto
 ```
+
+[Human plan review](automations/review-loop/README.md#human-plan-review) gates plans that match configurable criteria and records feedback and approval against the reviewed version.
 
 Use `--planning always` to require a plan-first lane, or `--planning never`
 for direct implementation. A plan-first lane can use a configured planning

@@ -21,6 +21,8 @@ import { readIssue } from "./lib/github.mjs"
 import { withIssueLane } from "./lib/issue-lanes.mjs"
 import { analyzeLane, formatAnalysis, resumeLane } from "./lib/recovery.mjs"
 import { StateStore } from "./lib/state.mjs"
+import { approveHumanPlanReview, recordHumanPlanFeedback } from "./lib/human-plan-review.mjs"
+import { loadHumanReviewCriteria } from "./lib/human-review-config.mjs"
 import { assertCaptureSupported } from "./lib/investigation-capture.mjs"
 import { assertQuiet } from "./lib/investigation-evidence.mjs"
 import { prepareLaneEvidence } from "./lib/investigation-prepare.mjs"
@@ -97,6 +99,13 @@ async function main() {
       context: { type: "string" },
       file: { type: "string" },
       output: { type: "string" },
+      "plan-commit": { type: "string" },
+      "verdict-id": { type: "string" },
+      excerpt: { type: "string" },
+      feedback: { type: "string" },
+      criterion: { type: "string" },
+      reason: { type: "string" },
+      timestamp: { type: "string" },
       once: { type: "boolean", default: false },
       force: { type: "boolean", default: false },
       resume: { type: "boolean", default: false },
@@ -138,6 +147,9 @@ async function main() {
     else if (command === "lane" && positionals[1] === "register") await register({ values, state, config: await loadHarnessConfig(values.config) })
     else if (command === "lane" && positionals[1] === "start") await launch({ values, state })
     else if (command === "lane" && positionals[1] === "close") await close({ values, state })
+    else if (command === "lane" && positionals[1] === "approve-plan") await approvePlan({ values, state })
+    else if (command === "lane" && positionals[1] === "plan-feedback") await planFeedback({ values, state })
+    else if (command === "lane" && positionals[1] === "halt-for-human") await haltForHuman({ values, state })
     else if (command === "lane" && positionals[1] === "set-max-rounds") await setMaxRounds({ values, state })
     else if (command === "lane" && positionals[1] === "recover") await recover({ values, state })
     else if (command === "lane" && positionals[1] === "resume") await resume({ values, state })
@@ -153,6 +165,48 @@ async function main() {
     process.exitCode = 1
   } finally {
     state.close()
+  }
+}
+
+async function haltForHuman({ values, state }) {
+  if (Boolean(values.worktree) === Boolean(values.issue)) throw new Error("Specify exactly one of --worktree or --issue")
+  if (!values.criterion || !values.reason?.trim()) throw new Error("halt-for-human requires --criterion and --reason")
+  const worktreePath = values.worktree ? await realpath(values.worktree) : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
+  const token = state.claimLane(worktreePath)
+  if (!token) throw new Error("Lane is busy; retry after the current dispatch completes")
+  try {
+    const lane = state.lane(worktreePath)
+    const settings = state.humanReviewSettings(worktreePath)
+    if (!lane || !settings || !Object.hasOwn(settings.criteria, values.criterion)) throw new Error("Unknown lane or human-review criterion")
+    if (!["building", "post_pr_feedback"].includes(lane.phase)) throw new Error("The implementation-time stop requires a lane in implementation")
+    state.haltForHuman(worktreePath, lane, { ...settings, intervention: { criterion: values.criterion, reason: values.reason.trim(), at: new Date().toISOString() } })
+    console.log(`stopped for human intervention: ${worktreePath}`)
+  } finally { state.releaseLane(worktreePath, token) }
+}
+
+async function planFeedback({ values, state }) {
+  if (Boolean(values.worktree) === Boolean(values.issue)) throw new Error("Specify exactly one of --worktree or --issue")
+  if (!values["plan-commit"] || !values["verdict-id"] || !values.feedback) throw new Error("plan-feedback requires --plan-commit, --verdict-id and --feedback")
+  const worktreePath = values.worktree ? await realpath(values.worktree) : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
+  const token = state.claimLane(worktreePath)
+  if (!token) throw new Error("Lane is busy; retry after the current dispatch completes")
+  try {
+    await recordHumanPlanFeedback({ state, worktreePath, expectedCommit: values["plan-commit"], expectedVerdictId: values["verdict-id"], feedback: values.feedback, timestamp: values.timestamp })
+    console.log(`feedback recorded: ${worktreePath}`)
+  } finally { state.releaseLane(worktreePath, token) }
+}
+
+async function approvePlan({ values, state }) {
+  if (Boolean(values.worktree) === Boolean(values.issue)) throw new Error("Specify exactly one of --worktree or --issue")
+  if (!values["plan-commit"] || !values["verdict-id"] || !values.excerpt) throw new Error("approve-plan requires --plan-commit, --verdict-id and --excerpt")
+  const worktreePath = values.worktree ? await realpath(values.worktree) : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
+  const token = state.claimLane(worktreePath)
+  if (!token) throw new Error("Lane is busy; retry after the current dispatch completes")
+  try {
+    const review = await approveHumanPlanReview({ state, worktreePath, expectedCommit: values["plan-commit"], expectedVerdictId: values["verdict-id"], excerpt: values.excerpt, timestamp: values.timestamp })
+    console.log(`approved: ${worktreePath}\t${review.evidence.commit}\t${review.verdictId}`)
+  } finally {
+    state.releaseLane(worktreePath, token)
   }
 }
 
@@ -211,6 +265,7 @@ async function launch({ values, state }) {
   const issueNumber = positiveInteger(values.issue, undefined, "--issue")
   const repoPath = await realpath(values.repo)
   const config = await loadLaneConfig({ repoPath, configPath: values.config })
+  const humanReviewCriteria = await loadHumanReviewCriteria(repoPath)
   const roles = rolesFor(values, config)
   const investigationCapture = resolveInvestigation(values.investigate)
   if (investigationCapture) assertCaptureSupported(roles)
@@ -246,11 +301,13 @@ async function launch({ values, state }) {
         : preflight
       const maxRounds = positiveInteger(values["max-rounds"], DEFAULT_MAX_ROUNDS, "--max-rounds")
       const workflowId = randomUUID()
-      const openingPrompt = values.prompt
+      const baseOpeningPrompt = values.prompt
         ? `${values.prompt}\n\nTARS workflow metadata for the first handoff: workflow_id ${workflowId}, round 1.`
         : planning === "required"
           ? planOpeningPrompt(issue, workflowId)
           : issueOpeningPrompt(issue, workflowId)
+      const criteriaText = Object.entries(humanReviewCriteria).map(([name, description]) => `- ${name}: ${description}`).join("\n")
+      const openingPrompt = `${baseOpeningPrompt}\n\nHuman-review criteria for this lane:\n${criteriaText}\n${planning === "required" ? "Include a Human Review Impact section in the plan assessing each criterion. In every plan-review handoff list matched names under human_review_criteria (omit the field when none match); either the author or reviewer can flag a match. Commit the plan and use tars handoff publish for the request. Do not begin implementation before TARS releases the gate." : "If implementation may match a criterion, stop before making that change; run tars lane halt-for-human --worktree <this-worktree> --criterion <name> --reason <explanation>, report it to the user, and wait for manual intervention."}`
       const lane = await startLane({
         aoe: laneAoe(new AoeClient()),
         state,
@@ -263,7 +320,7 @@ async function launch({ values, state }) {
         planningSource,
         planningReason,
         authorModel, reviewerModel, planModel, roles,
-        investigationCapture,
+        investigationCapture, humanReviewCriteria,
         provision: async (worktreePath) => {
           await Promise.all([provisionWorktreeHarnessRequirements({ root: ROOT, harness: roles.author, worktreePath }), provisionWorktreeHarnessRequirements({ root: ROOT, harness: roles.reviewer, worktreePath })])
           await provisionConfiguredWorktreeFiles({ config, repoPath, worktreePath })
@@ -468,8 +525,10 @@ async function selectPair(aoe, worktreePath, values, roles) {
 }
 
 function printStatus(state) {
-  for (const lane of state.lanes())
-    console.log(`${lane.worktreePath}\t${lane.state}\t${lane.planning}\t${lane.planningSource}\t${lane.planningReason ?? "-"}\t${lane.authorHarness}\t${lane.authorSessionId}\t${lane.reviewerHarness}\t${lane.reviewerSessionId}`)
+  for (const lane of state.lanes()) {
+    const review = state.humanPlanReview(lane.worktreePath)
+    console.log(`${lane.worktreePath}\t${lane.state}\t${lane.planning}\t${lane.planningSource}\t${lane.planningReason ?? "-"}\t${lane.authorHarness}\t${lane.authorSessionId}\t${lane.reviewerHarness}\t${lane.reviewerSessionId}${review ? `\thuman-review=${review.status}\tplan=${review.evidence.commit}\tverdict=${review.verdictId}\tnotification=${review.notification?.status ?? "not-sent"}` : ""}`)
+  }
 }
 
 function defaultStatePath() {
@@ -513,6 +572,9 @@ function printUsage() {
   tars lane register --worktree <path> [--author <harness> --reviewer <harness>] [--author-session <id> --reviewer-session <id> | --create-sessions]
   tars lane start --repo <path> --issue <number> [--author <harness> --reviewer <harness>] [--author-model <model> --reviewer-model <model>] [--classifier-model <model>] [--planning auto|always|never] [--plan-model <model>] [--investigate capture] [--branch <name>] [--worktree-name <name>] [--prompt <text>]
   tars lane close (--worktree <path> | --issue <number>) [--force]
+  tars lane approve-plan (--worktree <path> | --issue <number>) --plan-commit <sha> --verdict-id <id> --excerpt <approval> [--timestamp <ISO-time>]
+  tars lane plan-feedback (--worktree <path> | --issue <number>) --plan-commit <sha> --verdict-id <id> --feedback <text> [--timestamp <ISO-time>]
+  tars lane halt-for-human (--worktree <path> | --issue <number>) --criterion <name> --reason <explanation>
   tars lane set-max-rounds (--worktree <path> | --issue <number>) [--max-rounds <number> | --review-budget <number>] (at least one required) [--resume]
   tars lane recover --worktree <path> --role author|reviewer
   tars lane resume (--worktree <path> | --issue <number>) [--dispatch] [--create-sessions] [--retry-compaction]

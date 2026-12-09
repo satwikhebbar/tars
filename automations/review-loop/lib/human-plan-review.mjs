@@ -56,3 +56,20 @@ export async function humanPlanReviewIsCurrent({ state, worktreePath, verdictId 
     return false
   }
 }
+
+/** Record the human's feedback before the author revises the plan. */
+export async function recordHumanPlanFeedback({ state, worktreePath, expectedCommit, expectedVerdictId, feedback, timestamp }) {
+  const review = state.humanPlanReview(worktreePath)
+  if (!review || review.status !== "pending") throw new Error("Lane is not awaiting human plan feedback")
+  if (review.evidence.commit !== expectedCommit || review.verdictId !== expectedVerdictId) throw new Error("Feedback references a stale plan or verdict")
+  if (typeof feedback !== "string" || !feedback.trim() || [...feedback].length > 4000) throw new Error("Feedback must contain 1–4000 characters")
+  if (timestamp !== undefined && (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp)))) throw new Error("Feedback timestamp must be a valid date")
+  const current = await capturePlanEvidence({ worktreePath, planPath: review.evidence.planPath, verdictPath: review.verdictPath })
+  if (!samePlanEvidence(current, review.evidence)) throw new Error("Plan or reviewer verdict changed after the human review request")
+  const verdict = await readHandoff(review.verdictPath)
+  const settings = state.humanReviewSettings(worktreePath)
+  if (!settings) throw new Error("Human review configuration is missing")
+  const next = { ...review, status: "changes_requested", feedback: { text: feedback.trim(), timestamp: timestamp ?? new Date().toISOString(), timestampSource: timestamp === undefined ? "recorded" : "message" } }
+  state.recordHumanPlanFeedback(worktreePath, review, next, { ...settings, scheduleSourceVerdictId: null, roundBase: verdict.metadata.round })
+  return next
+}
