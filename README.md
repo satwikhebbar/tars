@@ -156,14 +156,6 @@ tars lane start \
   --planning auto
 ```
 
-## Investigation
-
-TARS can capture native session evidence for newly started Codex/OpenCode
-lanes and use it to analyze an active lane. Capture is opt-in with
-`--investigate capture`; investigation is available only while the lane is
-active. See the [investigation guide](automations/review-loop/INVESTIGATION.md)
-for setup, commands, reports, and evidence details.
-
 Use `--planning always` to require a plan-first lane, or `--planning never`
 for direct implementation. A plan-first lane can use a configured planning
 model:
@@ -340,4 +332,5 @@ tars lane diagnose --issue 44
 See the [review-loop reference](automations/review-loop/README.md) for all
 flags, persisted state, and handoff metadata. The canonical skill packages are
 under [`skills/`](skills/), and the tool-neutral handoff contract is under
-[`protocols/`](protocols/).
+[`protocols/`](protocols/). See [beta features](BETA.md) for capabilities still
+in development.
