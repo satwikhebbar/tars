@@ -201,7 +201,7 @@ Discuss feedback or explicit approval with the lane author. The author records a
 tars lane approve-plan --issue <number> --plan-commit <sha> --verdict-id <id> --excerpt 'I approve this plan' --timestamp <ISO-time>
 ```
 
-Omit `--timestamp` if unavailable; TARS records the time of entry instead. `tars lane plan-feedback` records feedback using the same lane, commit and verdict selectors. If notification delivery is uncertain, TARS holds the lane; inspect the issue and lane state before taking action. `tars lane diagnose` reports pending review or an implementation-time stop. During implementation, an agent discovering an unplanned matching change uses `tars lane halt-for-human` and stops for manual intervention. The criteria are judgments made by the agents, not deterministic detection of all affected changes.
+Omit `--timestamp` if unavailable; TARS records the time of entry instead. `tars lane plan-feedback` records feedback using the same lane, commit and verdict selectors. Waiting lanes are skipped by the normal fast dispatch loop; a 15-minute recovery check reconciles missed wakeups. Each decision is saved together with a durable lane wakeup, and its command attempts immediate dispatch. If the author session is still busy or dispatch fails, the watcher continues once it can. If notification delivery is uncertain, TARS holds the lane; inspect the issue and lane state before taking action. `tars lane diagnose` reports pending review or an implementation-time stop. During implementation, an agent discovering an unplanned matching change uses `tars lane halt-for-human` and stops for manual intervention. The criteria are judgments made by the agents, not deterministic detection of all affected changes.
 
 ### Investigate a lane
 

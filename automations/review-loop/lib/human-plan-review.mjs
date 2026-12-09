@@ -41,7 +41,7 @@ export async function approveHumanPlanReview({ state, worktreePath, expectedComm
   const current = await capturePlanEvidence({ worktreePath, planPath: review.evidence.planPath, verdictPath: review.verdictPath })
   if (!samePlanEvidence(current, review.evidence)) throw new Error("Plan or reviewer verdict changed after the human review request")
   const approved = { ...review, status: "approved", approval: { excerpt: excerpt.trim(), timestamp: timestamp ?? new Date().toISOString(), timestampSource: timestamp === undefined ? "recorded" : "message" } }
-  if (!state.replaceHumanPlanReview(worktreePath, review, approved)) throw new Error("Human review changed while recording approval; retry with the current plan")
+  state.approveHumanPlanReview(worktreePath, review, approved)
   return approved
 }
 

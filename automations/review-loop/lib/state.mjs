@@ -280,12 +280,30 @@ export class StateStore {
       .run(JSON.stringify(review), worktreePath, JSON.stringify(expected)).changes === 1
   }
 
+  approveHumanPlanReview(worktreePath, expected, review) {
+    this.database.exec("BEGIN IMMEDIATE")
+    try {
+      if (!this.replaceHumanPlanReview(worktreePath, expected, review)) throw new Error("Human review changed while recording approval; retry with the current plan")
+      this.wakeHumanReviewLane(worktreePath)
+      this.database.exec("COMMIT")
+    } catch (error) {
+      this.database.exec("ROLLBACK")
+      throw error
+    }
+  }
+
+  wakeHumanReviewLane(worktreePath) {
+    const lane = this.lane(worktreePath)
+    if (lane?.state === "awaiting_human_review") this.saveLane({ ...lane, state: "planning" })
+  }
+
   recordHumanPlanFeedback(worktreePath, expected, review, settings) {
     this.database.exec("BEGIN IMMEDIATE")
     try {
       if (!this.replaceHumanPlanReview(worktreePath, expected, review)) throw new Error("Human review changed while recording feedback")
       this.saveHumanReviewSettings(worktreePath, settings)
       this.markDispatched(worktreePath, `plan-verdict:${review.verdictId}:approved`, { boundaryKind: "human-feedback" })
+      this.wakeHumanReviewLane(worktreePath)
       this.database.exec("COMMIT")
     } catch (error) {
       this.database.exec("ROLLBACK")

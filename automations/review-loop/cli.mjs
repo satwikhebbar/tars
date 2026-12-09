@@ -194,6 +194,7 @@ async function planFeedback({ values, state }) {
     await recordHumanPlanFeedback({ state, worktreePath, expectedCommit: values["plan-commit"], expectedVerdictId: values["verdict-id"], feedback: values.feedback, timestamp: values.timestamp })
     console.log(`feedback recorded: ${worktreePath}`)
   } finally { state.releaseLane(worktreePath, token) }
+  await wakeReviewLane(state, worktreePath)
 }
 
 async function approvePlan({ values, state }) {
@@ -207,6 +208,16 @@ async function approvePlan({ values, state }) {
     console.log(`approved: ${worktreePath}\t${review.evidence.commit}\t${review.verdictId}`)
   } finally {
     state.releaseLane(worktreePath, token)
+  }
+  await wakeReviewLane(state, worktreePath)
+}
+
+async function wakeReviewLane(state, worktreePath) {
+  try {
+    const coordinator = new ReviewLoopCoordinator({ aoe: new AoeClient(), state })
+    for (const result of await coordinator.processLane(state.lane(worktreePath))) console.log(watchLogLine(formatDispatchResult(result)))
+  } catch (error) {
+    console.error(`Decision recorded; watcher will continue the lane: ${error.message}`)
   }
 }
 

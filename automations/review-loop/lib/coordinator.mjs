@@ -14,6 +14,7 @@ const HANDOFF_DIRECTORIES = ["inbox", "done"]
 export const ACTIVE_STATES = new Set(["idle", "waiting"])
 const COMPACTION_TIMEOUT_MS = 5 * 60_000
 const CLAIM_RENEW_MS = 15_000
+const HUMAN_REVIEW_RECOVERY_MS = 15 * 60_000
 
 /**
  * Refreshes a held lane claim on an interval until stopped, so a dispatch that
@@ -49,11 +50,23 @@ export class ReviewLoopCoordinator {
     this.codeRabbitQueue = codeRabbitQueue
     this.codeRabbitPollInterval = codeRabbitPollInterval
     this.nextCodeRabbitPoll = 0
+    this.nextHumanReviewRecovery = new Map()
   }
 
   async processAll() {
     const results = []
-    for (const lane of this.state.lanes()) results.push(...(await this.processLane(lane)))
+    for (const lane of this.state.lanes()) {
+      if (lane.state === "awaiting_human_review") {
+        const next = this.nextHumanReviewRecovery.get(lane.worktreePath)
+        if (next === undefined) {
+          this.nextHumanReviewRecovery.set(lane.worktreePath, Date.now() + HUMAN_REVIEW_RECOVERY_MS)
+          continue
+        }
+        if (Date.now() < next) continue
+        this.nextHumanReviewRecovery.set(lane.worktreePath, Date.now() + HUMAN_REVIEW_RECOVERY_MS)
+      } else this.nextHumanReviewRecovery.delete(lane.worktreePath)
+      results.push(...(await this.processLane(lane)))
+    }
     results.push(...await this.processCodeRabbit())
     return results
   }
@@ -89,6 +102,12 @@ export class ReviewLoopCoordinator {
   /** The unclaimed dispatch body; callers must hold the lane's dispatch claim. */
   async dispatchLane(lane) {
     if (["blocked", "human_review_intervention"].includes(lane.state)) return []
+    if (lane.state === "awaiting_human_review") {
+      const review = this.state.humanPlanReview(lane.worktreePath)
+      if (review?.status === "pending") return []
+      lane = { ...lane, state: "planning" }
+      this.state.saveLane(lane)
+    }
     if (lane.phase === "feedback_compacting") return this.advanceFeedbackCompaction(lane)
     const { handoffs, invalidHandoffs } = await handoffsFor(lane.worktreePath)
     const events = handoffs.map(classifyEvent).filter(Boolean).sort(compareEvents)
@@ -276,6 +295,9 @@ export class ReviewLoopCoordinator {
           }
         }
         if (humanReview && !await humanPlanReviewIsCurrent({ state: this.state, worktreePath: lane.worktreePath, verdictId: event.handoff.metadata.id })) {
+          if (humanReview.status === "pending" && humanReview.notification?.status === "sent" && this.state.hasDispatched(lane.worktreePath, `human-review-prompt:${humanReview.verdictId}`)) {
+            this.state.saveLane({ ...lane, state: "awaiting_human_review" })
+          }
           results.push({ event, action: "awaiting-human-plan-review" })
           break
         }
