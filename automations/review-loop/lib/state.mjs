@@ -73,6 +73,10 @@ export class StateStore {
         worktree_path TEXT PRIMARY KEY,
         issue_url TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS human_plan_reviews (
+        worktree_path TEXT PRIMARY KEY,
+        review_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS coderabbit_review_requests (
         pr_url TEXT NOT NULL,
         head_sha TEXT NOT NULL,
@@ -229,7 +233,24 @@ export class StateStore {
 
   deleteLane(worktreePath) {
     this.database.prepare("DELETE FROM lane_issues WHERE worktree_path = ?").run(worktreePath)
+    this.database.prepare("DELETE FROM human_plan_reviews WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lanes WHERE worktree_path = ?").run(worktreePath)
+  }
+
+  humanPlanReview(worktreePath) {
+    const row = this.database.prepare("SELECT review_json FROM human_plan_reviews WHERE worktree_path = ?").get(worktreePath)
+    return row ? JSON.parse(row.review_json) : null
+  }
+
+  saveHumanPlanReview(worktreePath, review) {
+    if (!this.lane(worktreePath)) throw new Error(`No registered lane for ${worktreePath}.`)
+    this.database.prepare("INSERT INTO human_plan_reviews (worktree_path, review_json) VALUES (?, ?) ON CONFLICT(worktree_path) DO UPDATE SET review_json = excluded.review_json")
+      .run(worktreePath, JSON.stringify(review))
+  }
+
+  replaceHumanPlanReview(worktreePath, expected, review) {
+    return this.database.prepare("UPDATE human_plan_reviews SET review_json = ? WHERE worktree_path = ? AND review_json = ?")
+      .run(JSON.stringify(review), worktreePath, JSON.stringify(expected)).changes === 1
   }
 
   bindLaneIssue(worktreePath, issueUrl) {

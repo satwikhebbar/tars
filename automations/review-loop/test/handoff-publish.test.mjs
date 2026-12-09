@@ -42,6 +42,22 @@ test("publishing without a supplied SHA works and concurrent publication has one
   assert.equal((await readHandoff(join(root, ".agent-handoff/inbox/implementation-1.md"))).metadata.head_commit, sha)
 })
 
+test("plan publication records the committed plan and refuses dirty or untracked targets", async (t) => {
+  const { root, draft, git } = await fixture(t)
+  const plan = join(root, "plan.md")
+  await writeFile(plan, "plan\n")
+  await writeFile(draft, "---\nid: plan-1\ntype: plan-review\ncreated_by: author\nworkflow_id: test\nround: 1\ntarget:\n  - plan.md\n---\n")
+  await assert.rejects(publishHandoff({ draftPath: draft, worktreePath: root }), /tracked regular file/)
+  await git("add", "plan.md")
+  await git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-m", "plan")
+  const sha = (await git("rev-parse", "HEAD")).stdout.trim()
+  await writeFile(plan, "modified\n")
+  await assert.rejects(publishHandoff({ draftPath: draft, worktreePath: root }), /uncommitted changes/)
+  await writeFile(plan, "plan\n")
+  const result = await publishHandoff({ draftPath: draft, worktreePath: root })
+  assert.equal((await readHandoff(result.path)).metadata.head_commit, sha)
+})
+
 test("missing HEAD or invalid protocol never publishes a partial handoff", async (t) => {
   const { root, draft } = await fixture(t)
   await writeFile(draft, (await readFile(draft, "utf8")).replace("round: 1", "round: 0"))
