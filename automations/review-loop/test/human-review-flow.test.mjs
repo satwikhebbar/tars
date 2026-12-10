@@ -4,12 +4,14 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { fileURLToPath } from "node:url"
 import test from "node:test"
 import { ReviewLoopCoordinator } from "../lib/coordinator.mjs"
-import { approveHumanPlanReview, recordHumanPlanFeedback } from "../lib/human-plan-review.mjs"
+import { approveHumanPlanReview } from "../lib/human-plan-review.mjs"
 import { StateStore } from "../lib/state.mjs"
 
 const exec = promisify(execFile)
+const cli = fileURLToPath(new URL("../cli.mjs", import.meta.url))
 
 test("human feedback repeats reviewer and schedule review before a version-bound approval releases the lane", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "tars-human-flow-")))
@@ -49,7 +51,8 @@ test("human feedback repeats reviewer and schedule review before a version-bound
   assert.deepEqual(await coordinator.processAll(), [])
   const restarted = new ReviewLoopCoordinator({ state, aoe })
   assert.deepEqual(await restarted.processAll(), [])
-  await recordHumanPlanFeedback({ state, worktreePath: root, expectedCommit: sha2, expectedVerdictId: "verdict2", feedback: "Please reconsider data retention." })
+  await exec(process.execPath, [cli, "lane", "resolve-human", "--worktree", root, "--outcome", "feedback", "--feedback", "Please reconsider data retention."])
+  await coordinator.processAll()
   assert.equal(state.lane(root).state, "planning")
   const sha3 = await plan("revised plan")
   await request("request3", 3, sha3); assert.equal((await coordinator.processAll())[0].action, "sent:codex")
@@ -59,13 +62,8 @@ test("human feedback repeats reviewer and schedule review before a version-bound
   await verdict("verdict4", 4, "request4"); assert.equal((await coordinator.processAll())[0].action, "awaiting-human-plan-review")
   const second = state.humanPlanReview(root); assert.equal(second.round, 2)
   await assert.rejects(approveHumanPlanReview({ state, worktreePath: root, expectedCommit: sha2, expectedVerdictId: "verdict2", excerpt: "I approve" }), /stale/)
-  await approveHumanPlanReview({ state, worktreePath: root, expectedCommit: sha4, expectedVerdictId: "verdict4", excerpt: "I approve this plan" })
-  assert.equal(state.lane(root).state, "planning")
-  // Simulate an older writer leaving a decided lane asleep: the slow recovery
-  // reconciles it even if the immediate command did not run.
-  state.saveLane({ ...state.lane(root), state: "awaiting_human_review" })
-  coordinator.nextHumanReviewRecovery.set(root, 0)
-  assert.equal((await coordinator.processAll())[0].action, "sent:author:build")
+  await exec(process.execPath, [cli, "lane", "resolve-human", "--worktree", root, "--outcome", "approved", "--excerpt", "I approve this plan"])
+  assert.equal((await coordinator.processAll()).some(item => item.action === "sent:author:build"), true)
   assert.deepEqual(await coordinator.processLane(state.lane(root)), [])
   assert.equal(sent.filter(x => /human approval is required/.test(x.message)).length, 2)
 })

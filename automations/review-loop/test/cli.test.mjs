@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import test from "node:test"
 import { StateStore } from "../lib/state.mjs"
+import { processInterventionEvents } from "../lib/human-intervention.mjs"
 
 const execFileAsync = promisify(execFile)
 const cliPath = fileURLToPath(new URL("../cli.mjs", import.meta.url))
@@ -19,9 +20,10 @@ test("implementation discovery stops the lane durably and recovery reports the r
   state.saveLane({ worktreePath: root, authorSessionId: "author", reviewerSessionId: "reviewer", state: "implementing", phase: "building", maxRounds: 5 })
   state.saveHumanReviewSettings(root, { criteria: { database: "schema changes" }, matched: [] })
   const args = [cliPath, "lane", "halt-for-human", "--worktree", root, "--state", statePath, "--criterion", "database", "--reason", "Migration discovered"]
-  assert.match((await execFileAsync(process.execPath, args)).stdout, /stopped for human/)
+  assert.match((await execFileAsync(process.execPath, args)).stdout, /queued:/)
+  await processInterventionEvents({ state, lane: state.lane(root), notify: async () => {} })
   assert.equal(state.lane(root).state, "human_review_intervention")
-  assert.equal(state.humanReviewSettings(root).intervention.reason, "Migration discovered")
+  assert.equal(state.interventionRequests(root)[0].reason, "Migration discovered")
   state.close()
 })
 

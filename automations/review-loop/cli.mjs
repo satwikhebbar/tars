@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { lstat, realpath, writeFile } from "node:fs/promises"
+import { watch as watchFiles } from "node:fs"
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs, promisify } from "node:util"
+import { DatabaseSync } from "node:sqlite"
 import { AoeClient, createPair, discoverPair, findActiveWorktreeSession, validatePair } from "./lib/aoe.mjs"
 import { assertHarnessAvailable, loadHarnessConfig, loadLaneConfig, provisionConfiguredWorktreeFiles, provisionWorktreeHarnessRequirements, resolveHarness, resolveHarnessModel } from "./lib/harnesses.mjs"
 import { ReviewLoopCoordinator } from "./lib/coordinator.mjs"
@@ -21,7 +23,6 @@ import { readIssue } from "./lib/github.mjs"
 import { withIssueLane } from "./lib/issue-lanes.mjs"
 import { analyzeLane, formatAnalysis, resumeLane } from "./lib/recovery.mjs"
 import { StateStore } from "./lib/state.mjs"
-import { approveHumanPlanReview, recordHumanPlanFeedback } from "./lib/human-plan-review.mjs"
 import { loadHumanReviewCriteria } from "./lib/human-review-config.mjs"
 import { assertCaptureSupported } from "./lib/investigation-capture.mjs"
 import { assertQuiet } from "./lib/investigation-evidence.mjs"
@@ -31,6 +32,7 @@ import { queryEvidence } from "./lib/investigation-query.mjs"
 import { resolveInvestigationQuestion } from "./lib/investigation-question.mjs"
 import { runInvestigationAnalyst } from "./lib/investigation-analyst.mjs"
 import { readReportFile, validateInvestigationReport, renderInvestigationReport } from "./lib/investigation-report.mjs"
+import { publishInterventionEvent, readInterventionSnapshot } from "./lib/human-intervention-events.mjs"
 
 const DEFAULT_INTERVAL_MS = 2_000
 const DEFAULT_MAX_ROUNDS = 5
@@ -106,6 +108,12 @@ async function main() {
       criterion: { type: "string" },
       reason: { type: "string" },
       timestamp: { type: "string" },
+      kind: { type: "string" },
+      outcome: { type: "string" },
+      "request-id": { type: "string" },
+      summary: { type: "string" },
+      "context-url": { type: "string" },
+      "resume-state": { type: "string" },
       once: { type: "boolean", default: false },
       force: { type: "boolean", default: false },
       resume: { type: "boolean", default: false },
@@ -139,6 +147,24 @@ async function main() {
     await evidenceCache({ action: positionals[1], values })
     return
   }
+  if (command === "lane" && positionals[1] === "human-status") {
+    if (!values.worktree || values.issue) throw new Error("human-status requires --worktree")
+    const snapshot = await readInterventionSnapshot(await realpath(values.worktree))
+    console.log(snapshot ? JSON.stringify(snapshot, null, 2) : "No processed human intervention events")
+    return
+  }
+  if (command === "lane" && ["request-human", "resolve-human", "recover-human-notification"].includes(positionals[1])) {
+    await queueHumanCommand(positionals[1], values)
+    return
+  }
+  if (command === "lane" && positionals[1] === "halt-for-human") {
+    await queueHumanCommand("request-human", { ...values, kind: "implementation-review" })
+    return
+  }
+  if (command === "lane" && ["approve-plan", "plan-feedback"].includes(positionals[1])) {
+    await queueHumanCommand("resolve-human", { ...values, outcome: positionals[1] === "approve-plan" ? "approved" : "feedback" })
+    return
+  }
   const state = new StateStore(values.state ?? defaultStatePath())
   try {
     await state.open()
@@ -147,9 +173,6 @@ async function main() {
     else if (command === "lane" && positionals[1] === "register") await register({ values, state, config: await loadHarnessConfig(values.config) })
     else if (command === "lane" && positionals[1] === "start") await launch({ values, state })
     else if (command === "lane" && positionals[1] === "close") await close({ values, state })
-    else if (command === "lane" && positionals[1] === "approve-plan") await approvePlan({ values, state })
-    else if (command === "lane" && positionals[1] === "plan-feedback") await planFeedback({ values, state })
-    else if (command === "lane" && positionals[1] === "halt-for-human") await haltForHuman({ values, state })
     else if (command === "lane" && positionals[1] === "set-max-rounds") await setMaxRounds({ values, state })
     else if (command === "lane" && positionals[1] === "recover") await recover({ values, state })
     else if (command === "lane" && positionals[1] === "resume") await resume({ values, state })
@@ -168,57 +191,49 @@ async function main() {
   }
 }
 
-async function haltForHuman({ values, state }) {
+async function queueHumanCommand(command, values) {
   if (Boolean(values.worktree) === Boolean(values.issue)) throw new Error("Specify exactly one of --worktree or --issue")
-  if (!values.criterion || !values.reason?.trim()) throw new Error("halt-for-human requires --criterion and --reason")
-  const worktreePath = values.worktree ? await realpath(values.worktree) : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
-  const token = state.claimLane(worktreePath)
-  if (!token) throw new Error("Lane is busy; retry after the current dispatch completes")
+  let db
   try {
-    const lane = state.lane(worktreePath)
-    const settings = state.humanReviewSettings(worktreePath)
-    if (!lane || !settings || !Object.hasOwn(settings.criteria, values.criterion)) throw new Error("Unknown lane or human-review criterion")
-    if (!["building", "post_pr_feedback"].includes(lane.phase)) throw new Error("The implementation-time stop requires a lane in implementation")
-    state.haltForHuman(worktreePath, lane, { ...settings, intervention: { criterion: values.criterion, reason: values.reason.trim(), at: new Date().toISOString() } })
-    console.log(`stopped for human intervention: ${worktreePath}`)
-  } finally { state.releaseLane(worktreePath, token) }
-}
-
-async function planFeedback({ values, state }) {
-  if (Boolean(values.worktree) === Boolean(values.issue)) throw new Error("Specify exactly one of --worktree or --issue")
-  if (!values["plan-commit"] || !values["verdict-id"] || !values.feedback) throw new Error("plan-feedback requires --plan-commit, --verdict-id and --feedback")
-  const worktreePath = values.worktree ? await realpath(values.worktree) : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
-  const token = state.claimLane(worktreePath)
-  if (!token) throw new Error("Lane is busy; retry after the current dispatch completes")
-  try {
-    await recordHumanPlanFeedback({ state, worktreePath, expectedCommit: values["plan-commit"], expectedVerdictId: values["verdict-id"], feedback: values.feedback, timestamp: values.timestamp })
-    console.log(`feedback recorded: ${worktreePath}`)
-  } finally { state.releaseLane(worktreePath, token) }
-  await wakeReviewLane(state, worktreePath)
-}
-
-async function approvePlan({ values, state }) {
-  if (Boolean(values.worktree) === Boolean(values.issue)) throw new Error("Specify exactly one of --worktree or --issue")
-  if (!values["plan-commit"] || !values["verdict-id"] || !values.excerpt) throw new Error("approve-plan requires --plan-commit, --verdict-id and --excerpt")
-  const worktreePath = values.worktree ? await realpath(values.worktree) : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
-  const token = state.claimLane(worktreePath)
-  if (!token) throw new Error("Lane is busy; retry after the current dispatch completes")
-  try {
-    const review = await approveHumanPlanReview({ state, worktreePath, expectedCommit: values["plan-commit"], expectedVerdictId: values["verdict-id"], excerpt: values.excerpt, timestamp: values.timestamp })
-    console.log(`approved: ${worktreePath}\t${review.evidence.commit}\t${review.verdictId}`)
-  } finally {
-    state.releaseLane(worktreePath, token)
-  }
-  await wakeReviewLane(state, worktreePath)
-}
-
-async function wakeReviewLane(state, worktreePath) {
-  try {
-    const coordinator = new ReviewLoopCoordinator({ aoe: new AoeClient(), state })
-    for (const result of await coordinator.processLane(state.lane(worktreePath))) console.log(watchLogLine(formatDispatchResult(result)))
-  } catch (error) {
-    console.error(`Decision recorded; watcher will continue the lane: ${error.message}`)
-  }
+    let worktreePath
+    if (values.worktree) worktreePath = await realpath(values.worktree)
+    else {
+      db = new DatabaseSync(values.state ?? defaultStatePath(), { readOnly: true })
+      const issue = positiveInteger(values.issue, undefined, "--issue")
+      const rows = db.prepare("SELECT l.worktree_path, i.issue_url FROM lanes l LEFT JOIN lane_issues i USING(worktree_path)").all()
+      const matches = rows.filter(row => row.issue_url ? new RegExp(`/issues/${issue}/?$`).test(row.issue_url) : new RegExp(`^issue-${issue}-`).test(row.worktree_path.split("/").at(-1)))
+      if (matches.length !== 1) throw new Error("Issue does not identify exactly one registered lane")
+      worktreePath = matches[0].worktree_path
+    }
+    const id = randomUUID()
+    const base = { id, createdAt: new Date().toISOString() }
+    let event
+    if (command === "request-human") {
+      event = { ...base, action: "request", kind: values.kind, reason: values.reason, ...(values.criterion ? { criterion: values.criterion } : {}), ...(values["context-url"] ? { contextUrl: values["context-url"] } : {}) }
+    } else if (command === "recover-human-notification") {
+      event = { ...base, action: "notification-recovery", requestId: values["request-id"], outcome: values.outcome }
+    } else {
+      const outcome = values.outcome
+      let requestId = values["request-id"]
+      if (!requestId && outcome === "intervened") {
+        const snapshot = await readInterventionSnapshot(worktreePath)
+        const ids = (snapshot?.requests ?? []).map(item => item.id)
+        if (ids.length !== 1) throw new Error("Specify --request-id when there is not exactly one open request")
+        requestId = ids[0]
+      }
+      let planCommit = values["plan-commit"]
+      let verdictId = values["verdict-id"]
+      if (outcome === "approved" || outcome === "feedback") {
+        const snapshot = await readInterventionSnapshot(worktreePath)
+        planCommit ??= snapshot?.plan?.commit
+        verdictId ??= snapshot?.plan?.verdictId
+        requestId ??= verdictId
+      }
+      event = { ...base, action: "resolve", requestId, outcome, ...(values.summary ? { summary: values.summary } : {}), ...(values["resume-state"] ? { resumeState: values["resume-state"] } : {}), ...(values.excerpt ? { excerpt: values.excerpt } : {}), ...(values.feedback ? { feedback: values.feedback } : {}), ...(values.timestamp ? { timestamp: values.timestamp } : {}), ...(planCommit ? { planCommit } : {}), ...(verdictId ? { verdictId } : {}) }
+    }
+    await publishInterventionEvent(worktreePath, event)
+    console.log(`queued: ${event.id}${event.action === "request" ? ` request=${event.id}` : ` request=${event.requestId}`} (watcher must process this event)`)
+  } finally { db?.close() }
 }
 
 function rolesFor(values, config) {
@@ -244,14 +259,52 @@ async function watch({ values, state, aoe = new AoeClient() }) {
   const hourlyLimit = positiveInteger(process.env.TARS_CODERABBIT_REVIEWS_PER_HOUR, 1, "TARS_CODERABBIT_REVIEWS_PER_HOUR")
   const codeRabbitPollInterval = Math.max(1, Math.min(PR_FEEDBACK_INTERVAL_MS, Math.floor(60 * 60_000 / hourlyLimit)))
   const codeRabbitQueue = new CodeRabbitReviewQueue({ state, hourlyLimit })
-  const coordinator = new ReviewLoopCoordinator({ aoe, state, pollPrFeedback: true, codeRabbitQueue, codeRabbitPollInterval })
-  const processOnce = async () => {
-    const results = await coordinator.processAll()
-    for (const result of results) console.log(watchLogLine(formatDispatchResult(result)))
+  const coordinator = new ReviewLoopCoordinator({ aoe, state, pollPrFeedback: true, codeRabbitQueue, codeRabbitPollInterval, eventDrivenInterventions: true })
+  const watchers = new Map()
+  const pending = new Set()
+  const fallbackToPolling = error => {
+    coordinator.eventDrivenInterventions = false
+    for (const watcher of watchers.values()) watcher.close()
+    watchers.clear()
+    logWatchError(error)
   }
-  await processOnce()
-  if (values.once) return
-  await waitForInterrupt(processOnce, interval)
+  let running = false
+  const processOnce = async () => {
+    if (running) return
+    running = true
+    try {
+      if (coordinator.eventDrivenInterventions) {
+        const lanes = state.lanes()
+        const paths = new Set(lanes.map(lane => lane.worktreePath))
+        for (const [path, watcher] of watchers) if (!paths.has(path)) { watcher.close(); watchers.delete(path); pending.delete(path) }
+        for (const lane of lanes) {
+          if (watchers.has(lane.worktreePath)) continue
+          try {
+            const directory = join(lane.worktreePath, ".agent-handoff", "human-intervention")
+            await mkdir(directory, { recursive: true })
+            const watcher = watchFiles(directory, () => pending.add(lane.worktreePath))
+            watcher.on("error", fallbackToPolling)
+            watchers.set(lane.worktreePath, watcher)
+            pending.add(lane.worktreePath)
+          } catch (error) { fallbackToPolling(error); break }
+        }
+      }
+      const results = await coordinator.processAll()
+      if (coordinator.eventDrivenInterventions) for (const path of [...pending]) {
+        const lane = state.lane(path)
+        if (!lane) { pending.delete(path); continue }
+        let claimed = false
+        const extra = await coordinator.processLane(lane, { onClaim: () => { claimed = true; pending.delete(path) } })
+        if (!claimed) pending.add(path)
+        results.push(...extra)
+      }
+      for (const result of results) console.log(watchLogLine(formatDispatchResult(result)))
+    } finally { running = false }
+  }
+  try {
+    await processOnce()
+    if (!values.once) await waitForInterrupt(processOnce, interval)
+  } finally { for (const watcher of watchers.values()) watcher.close() }
 }
 
 function formatDispatchResult(result) {
@@ -318,7 +371,7 @@ async function launch({ values, state }) {
           ? planOpeningPrompt(issue, workflowId)
           : issueOpeningPrompt(issue, workflowId)
       const criteriaText = Object.entries(humanReviewCriteria).map(([name, description]) => `- ${name}: ${description}`).join("\n")
-      const openingPrompt = `${baseOpeningPrompt}\n\nHuman-review criteria for this lane:\n${criteriaText}\n${planning === "required" ? "Include a Human Review Impact section in the plan assessing each criterion. In every plan-review handoff list matched names under human_review_criteria (omit the field when none match); either the author or reviewer can flag a match. Commit the plan and use tars handoff publish for the request. Do not begin implementation before TARS releases the gate." : "If implementation may match a criterion, stop before making that change; run tars lane halt-for-human --worktree <this-worktree> --criterion <name> --reason <explanation>, report it to the user, and wait for manual intervention."}`
+      const openingPrompt = `${baseOpeningPrompt}\n\nWhen blocked on developer input, run tars lane request-human --kind input --worktree <this-worktree> --reason <question and context>, wait for the developer, then run tars lane resolve-human --outcome intervened --worktree <this-worktree> --summary <direction>. Confirm each queued event using tars lane human-status --worktree <this-worktree>.\n\nHuman-review criteria for this lane:\n${criteriaText}\n${planning === "required" ? "Include a Human Review Impact section in the plan assessing each criterion. In every plan-review handoff list matched names under human_review_criteria (omit the field when none match); either the author or reviewer can flag a match. Commit the plan and use tars handoff publish for the request. Do not begin implementation before TARS releases the gate." : "If implementation may match a criterion, stop before making that change; run tars lane request-human --kind implementation-review --worktree <this-worktree> --criterion <name> --reason <explanation>, and wait for the developer. After intervention, run tars lane resolve-human --outcome intervened --worktree <this-worktree> --summary <direction>."}`
       const lane = await startLane({
         aoe: laneAoe(new AoeClient()),
         state,
@@ -538,7 +591,8 @@ async function selectPair(aoe, worktreePath, values, roles) {
 function printStatus(state) {
   for (const lane of state.lanes()) {
     const review = state.humanPlanReview(lane.worktreePath)
-    console.log(`${lane.worktreePath}\t${lane.state}\t${lane.planning}\t${lane.planningSource}\t${lane.planningReason ?? "-"}\t${lane.authorHarness}\t${lane.authorSessionId}\t${lane.reviewerHarness}\t${lane.reviewerSessionId}${review ? `\thuman-review=${review.status}\tplan=${review.evidence.commit}\tverdict=${review.verdictId}\tnotification=${review.notification?.status ?? "not-sent"}` : ""}`)
+    const intervention = state.interventionRequests(lane.worktreePath).find(item => item.status === "open")
+    console.log(`${lane.worktreePath}\t${lane.state}\t${lane.planning}\t${lane.planningSource}\t${lane.planningReason ?? "-"}\t${lane.authorHarness}\t${lane.authorSessionId}\t${lane.reviewerHarness}\t${lane.reviewerSessionId}${review ? `\thuman-review=${review.status}\tplan=${review.evidence.commit}\tverdict=${review.verdictId}\tnotification=${review.notification?.status ?? "not-sent"}` : ""}${intervention ? `\thuman-input=${intervention.id}\treason=${intervention.reason}\tnotification=${intervention.notification?.status}` : ""}`)
   }
 }
 
@@ -586,6 +640,10 @@ function printUsage() {
   tars lane approve-plan (--worktree <path> | --issue <number>) --plan-commit <sha> --verdict-id <id> --excerpt <approval> [--timestamp <ISO-time>]
   tars lane plan-feedback (--worktree <path> | --issue <number>) --plan-commit <sha> --verdict-id <id> --feedback <text> [--timestamp <ISO-time>]
   tars lane halt-for-human (--worktree <path> | --issue <number>) --criterion <name> --reason <explanation>
+  tars lane request-human (--worktree <path> | --issue <number>) --kind input|implementation-review --reason <text> [--criterion <name>] [--context-url <https-url>]
+  tars lane resolve-human (--worktree <path> | --issue <number>) --outcome intervened|approved|feedback [--request-id <id>] [--summary <text>] [--resume-state <state>] [--plan-commit <sha> --verdict-id <id>] [--excerpt <text> | --feedback <text>]
+  tars lane recover-human-notification (--worktree <path> | --issue <number>) --request-id <id> --outcome sent|retry
+  tars lane human-status --worktree <path>
   tars lane set-max-rounds (--worktree <path> | --issue <number>) [--max-rounds <number> | --review-budget <number>] (at least one required) [--resume]
   tars lane recover --worktree <path> --role author|reviewer
   tars lane resume (--worktree <path> | --issue <number>) [--dispatch] [--create-sessions] [--retry-compaction]

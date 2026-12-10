@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import test from "node:test"
 import { StateStore } from "../lib/state.mjs"
 import { approveHumanPlanReview, humanPlanReviewIsCurrent, requestHumanPlanReview } from "../lib/human-plan-review.mjs"
+import { processInterventionEvents } from "../lib/human-intervention.mjs"
 
 const run = promisify(execFile)
 
@@ -54,8 +55,10 @@ test("persists version-bound human decisions and rejects stale or missing eviden
   assert.equal(state.humanPlanReview(root).approval, null)
   const cli = fileURLToPath(new URL("../cli.mjs", import.meta.url))
   const args = [cli, "lane", "approve-plan", "--worktree", root, "--state", db, "--plan-commit", commit, "--verdict-id", "v1", "--excerpt", "I approve this plan", "--timestamp", "2026-01-01T00:00:00Z"]
-  await assert.rejects(run(process.execPath, args.map((value) => value === "v1" ? "stale" : value)), /stale/)
-  assert.match((await run(process.execPath, args)).stdout, /approved:/)
+  await run(process.execPath, args.map((value) => value === "v1" ? "stale" : value))
+  assert.match((await processInterventionEvents({ state, lane: state.lane(root) }))[0].reason, /changed/)
+  assert.match((await run(process.execPath, args)).stdout, /queued:/)
+  await processInterventionEvents({ state, lane: state.lane(root) })
   assert.equal(state.humanPlanReview(root).approval.timestampSource, "message")
   await requestHumanPlanReview(request)
   await writeFile(join(root, "plan.md"), "new plan\n")

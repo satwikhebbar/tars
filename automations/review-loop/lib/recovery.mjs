@@ -45,6 +45,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
     pending: [],
     unconfirmed: [],
   }
+  analysis.intervention = state.interventionRequests?.(worktreePath).find(item => item.status === "open")
   const finish = (verdict, reason) => {
     analysis.verdict = verdict
     analysis.reasons.push(reason)
@@ -485,6 +486,7 @@ export function formatAnalysis(analysis) {
     `          reviewer ${sessions.reviewer.id} [${sessions.reviewer.activity}]`,
     `Verdict:  ${analysis.verdict}`,
   ]
+  if (analysis.intervention) lines.push(`Human input: ${analysis.intervention.id} (${analysis.intervention.kind}); ${analysis.intervention.reason}; notification: ${analysis.intervention.notification?.status ?? "pending"}`)
   for (const reason of analysis.reasons) lines.push(`  reason: ${reason}`)
   if (analysis.nextEvent) {
     lines.push(`Next:     ${analysis.nextEvent.key} -> ${analysis.nextTarget} [${analysis.nextEvent.destination}]`)

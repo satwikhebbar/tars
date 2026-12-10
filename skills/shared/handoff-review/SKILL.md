@@ -21,7 +21,8 @@ target, or assigned iteration.
 - After committing a plan, draft its plan-review handoff outside `.agent-handoff/` and run `tars handoff publish --file <draft-path>` from the lane worktree. The command binds the request to the committed plan and publishes it atomically.
 - Set `created_by: author`; preserve `workflow_id`, increment `round`, and copy any assigned `iteration`. Before publishing, run `tars handoff validate --path <handoff-file>` and correct every reported error.
 - When changes are requested, consume the reviewer handoff, make and verify the requested change, commit, then publish the next author response.
-- During implementation, if a newly discovered change matches a supplied criterion and was not covered by the approved plan, use `tars lane halt-for-human` as instructed by TARS and wait for manual intervention.
+- During implementation, if a newly discovered change matches a supplied criterion and was not covered by the approved plan, run `tars lane request-human --kind implementation-review --worktree <path> --criterion <name> --reason <explanation>` and wait for the developer. Record their direction with `tars lane resolve-human --outcome intervened --worktree <path> --summary <direction>` before continuing.
+- When blocked on other developer input, use `tars lane request-human --kind input --worktree <path> --reason <question and context>`, wait for the developer, and record their direction with the same `resolve-human` command. A queued command is not yet recorded: check `tars lane human-status --worktree <path>` and confirm the event was applied before continuing.
 - For feedback on an already-approved pull request, include `reopen: true` in the implementation response. It reopens the lane and routes the response to the reviewer.
 
 ### Implementation response
@@ -88,7 +89,7 @@ cleanup: archive
 - Use outcome `approved`, `changes_requested`, or `blocked`. An approved plan must include positive `iteration_count`, a numbered implementation-iterations schedule, and the review budget the implementation may consume: either `review_budget <total including PR reserve>` or `review_budget_per_iteration <allowance>`. Allow at least three `changes_requested` retries per iteration, plus three reserved for PR feedback. TARS enforces this minimum and protects the PR reserve until the lane enters PR feedback. The initial submission and approvals consume no retries.
 - Review only the requested plan or immutable commit. Do not edit implementation files.
 - For a plan, assess the supplied human-review criteria independently and include matched names in `human_review_criteria` on the verdict, including matches missed by the author. If the request has `schedule_for`, verify that the complete iteration schedule and budget are in the plan before approving.
-- During implementation, if a newly discovered change matches a supplied criterion and was not covered by the approved plan, use `tars lane halt-for-human` as instructed by TARS and wait for manual intervention.
+- During implementation, if a newly discovered change matches a supplied criterion and was not covered by the approved plan, run `tars lane request-human --kind implementation-review --worktree <path> --criterion <name> --reason <explanation>` and wait for the developer. Record their direction with `tars lane resolve-human --outcome intervened --worktree <path> --summary <direction>` before continuing.
 
 ### Code review method
 

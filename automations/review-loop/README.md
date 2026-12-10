@@ -201,7 +201,26 @@ Discuss feedback or explicit approval with the lane author. The author records a
 tars lane approve-plan --issue <number> --plan-commit <sha> --verdict-id <id> --excerpt 'I approve this plan' --timestamp <ISO-time>
 ```
 
-Omit `--timestamp` if unavailable; TARS records the time of entry instead. `tars lane plan-feedback` records feedback using the same lane, commit and verdict selectors. Waiting lanes are skipped by the normal fast dispatch loop; a 15-minute recovery check reconciles missed wakeups. Each decision is saved together with a durable lane wakeup, and its command attempts immediate dispatch. If the author session is still busy or dispatch fails, the watcher continues once it can. If notification delivery is uncertain, TARS holds the lane; inspect the issue and lane state before taking action. `tars lane diagnose` reports pending review or an implementation-time stop. During implementation, an agent discovering an unplanned matching change uses `tars lane halt-for-human` and stops for manual intervention. The criteria are judgments made by the agents, not deterministic detection of all affected changes.
+Omit `--timestamp` if unavailable; TARS records the time of entry instead. `tars lane plan-feedback` records feedback using the same lane, commit and verdict selectors. The commands queue a lane-local event; the watcher validates and records the decision and wakes the lane. Use `tars lane human-status --worktree <path>` to confirm the event was applied before revising the plan. The watcher checks for new events while the lane waits, with the 15-minute recovery check retained for missed wakeups. If notification delivery is uncertain, inspect the issue and lane state before taking action. The criteria are judgments made by the agents, not deterministic detection of all affected changes.
+
+### Developer input and interventions
+
+When the author needs direction, it can ask the developer to return to the lane:
+
+```sh
+tars lane request-human --issue 44 --kind input --reason 'Which scope should I use? Context: ...'
+tars lane resolve-human --issue 44 --outcome intervened --summary 'Keep the original scope'
+```
+
+TARS generates request IDs. A resolution selects the sole open request automatically; specify `--request-id` if needed. An input request appears in `tars status` and `tars lane diagnose` and posts a GitHub issue comment mentioning the authenticated `gh` user. Include `--context-url <https-url>` to link a PR or other relevant context. It does not change the underlying lane state or suppress dispatch; the author must wait for the developer. The developer replies in the author session, and the author records the intervention before continuing.
+
+For an implementation-time human-review criterion, use `--kind implementation-review --criterion <name>` instead. This stops dispatch and saves the prior lane state. `resolve-human --outcome intervened` restores that state after the developer intervenes. `halt-for-human` is a compatibility alias for this request.
+
+Stops created by an older TARS version did not preserve the prior lane state. After inspecting such a lane and completing the intervention, recover it with `resolve-human --outcome intervened --request-id legacy --resume-state <state>`; supply the prior state explicitly rather than guessing. Supported states are `approved`, `implementing`, `reviewing`, and `watching`.
+
+For a pending plan review, `resolve-human --outcome approved --excerpt 'I approve this plan'` or `--outcome feedback --feedback '...'` selects the current review and binds the event to its plan commit and verdict. `approve-plan` and `plan-feedback` remain aliases with their existing selectors. An approval requires the developer's explicit words; a feedback event must be processed before the author revises the plan. Reviewers review the revised plan before another human review.
+
+All these commands write a lane-local event rather than the TARS database. With `--worktree`, they do not access that database; `--issue` reads it to find the lane. A `queued` response means the watcher has not necessarily recorded or sent it. Keep the watcher running and use `tars lane human-status --worktree <path>` to check whether the event was applied or rejected. The command reads a lane-local status snapshot without accessing the TARS database. If a notification's status is `uncertain`, inspect the GitHub issue first. Then use `tars lane recover-human-notification --issue 44 --request-id <id> --outcome sent` if the comment exists, or `--outcome retry` if it does not. The watcher does not automatically retry an uncertain delivery.
 
 ### Investigate a lane
 

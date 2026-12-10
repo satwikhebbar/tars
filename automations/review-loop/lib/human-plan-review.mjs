@@ -30,7 +30,7 @@ export async function requestHumanPlanReview({ state, worktreePath, requestPath,
 }
 
 /** Record the human's explicit decision, after checking that its evidence is still current. */
-export async function approveHumanPlanReview({ state, worktreePath, expectedCommit, expectedVerdictId, excerpt, timestamp }) {
+export async function approveHumanPlanReview({ state, worktreePath, expectedCommit, expectedVerdictId, excerpt, timestamp, eventId }) {
   const review = state.humanPlanReview(worktreePath)
   if (!review || review.status !== "pending") throw new Error("Lane is not awaiting human plan approval")
   if (review.evidence.commit !== expectedCommit || review.verdictId !== expectedVerdictId) throw new Error("Approval references a stale plan or verdict")
@@ -40,7 +40,7 @@ export async function approveHumanPlanReview({ state, worktreePath, expectedComm
   if (timestamp !== undefined && (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp)))) throw new Error("Approval timestamp must be a valid date")
   const current = await capturePlanEvidence({ worktreePath, planPath: review.evidence.planPath, verdictPath: review.verdictPath })
   if (!samePlanEvidence(current, review.evidence)) throw new Error("Plan or reviewer verdict changed after the human review request")
-  const approved = { ...review, status: "approved", approval: { excerpt: excerpt.trim(), timestamp: timestamp ?? new Date().toISOString(), timestampSource: timestamp === undefined ? "recorded" : "message" } }
+  const approved = { ...review, status: "approved", approval: { excerpt: excerpt.trim(), timestamp: timestamp ?? new Date().toISOString(), timestampSource: timestamp === undefined ? "recorded" : "message", ...(eventId ? { eventId } : {}) } }
   state.approveHumanPlanReview(worktreePath, review, approved)
   return approved
 }
@@ -58,7 +58,7 @@ export async function humanPlanReviewIsCurrent({ state, worktreePath, verdictId 
 }
 
 /** Record the human's feedback before the author revises the plan. */
-export async function recordHumanPlanFeedback({ state, worktreePath, expectedCommit, expectedVerdictId, feedback, timestamp }) {
+export async function recordHumanPlanFeedback({ state, worktreePath, expectedCommit, expectedVerdictId, feedback, timestamp, eventId }) {
   const review = state.humanPlanReview(worktreePath)
   if (!review || review.status !== "pending") throw new Error("Lane is not awaiting human plan feedback")
   if (review.evidence.commit !== expectedCommit || review.verdictId !== expectedVerdictId) throw new Error("Feedback references a stale plan or verdict")
@@ -69,7 +69,7 @@ export async function recordHumanPlanFeedback({ state, worktreePath, expectedCom
   const verdict = await readHandoff(review.verdictPath)
   const settings = state.humanReviewSettings(worktreePath)
   if (!settings) throw new Error("Human review configuration is missing")
-  const next = { ...review, status: "changes_requested", feedback: { text: feedback.trim(), timestamp: timestamp ?? new Date().toISOString(), timestampSource: timestamp === undefined ? "recorded" : "message" } }
+  const next = { ...review, status: "changes_requested", feedback: { text: feedback.trim(), timestamp: timestamp ?? new Date().toISOString(), timestampSource: timestamp === undefined ? "recorded" : "message", ...(eventId ? { eventId } : {}) } }
   state.recordHumanPlanFeedback(worktreePath, review, next, { ...settings, scheduleSourceVerdictId: null, roundBase: verdict.metadata.round })
   return next
 }

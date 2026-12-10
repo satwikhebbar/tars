@@ -330,7 +330,15 @@ tars lane resume --issue 44
 
 # Inspect a stuck or interrupted lane without sending prompts.
 tars lane diagnose --issue 44
+
+# Ask the developer for input, then record their direction after they return.
+tars lane request-human --issue 44 --kind input --reason 'Which scope should I use?'
+tars lane resolve-human --issue 44 --outcome intervened --summary 'Keep the original scope'
 ```
+
+These human-intervention commands queue lane-local events; the watcher records
+them and sends the GitHub notification. See the review-loop reference for
+status checks, plan approvals, and implementation-time review stops.
 
 See the [review-loop reference](automations/review-loop/README.md) for all
 flags, persisted state, and handoff metadata. The canonical skill packages are

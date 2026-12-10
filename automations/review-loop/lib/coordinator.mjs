@@ -1,4 +1,4 @@
-import { access, readdir, readFile } from "node:fs/promises"
+import { access, readdir, readFile, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { isWorkflowHandoff, isWorkflowHandoffCandidate, readHandoff, validateWorkflowHandoff } from "./handoff.mjs"
 import { markedDispatch } from "./investigation-dispatch.mjs"
@@ -9,6 +9,8 @@ import { readCodexCompactions } from "./codex-compaction.mjs"
 import { humanPlanReviewIsCurrent, requestHumanPlanReview } from "./human-plan-review.mjs"
 import { capturePlanEvidence, samePlanEvidence } from "./plan-evidence.mjs"
 import { sendHumanReviewNotification } from "./human-review-notification.mjs"
+import { processInterventionEvents } from "./human-intervention.mjs"
+import { writeInterventionSnapshot } from "./human-intervention-events.mjs"
 
 const HANDOFF_DIRECTORIES = ["inbox", "done"]
 export const ACTIVE_STATES = new Set(["idle", "waiting"])
@@ -37,10 +39,13 @@ export function startClaimRenewal(renew, intervalMs = CLAIM_RENEW_MS) {
 
 /** Coordinates one persisted author/reviewer pair per worktree through durable handoff files. */
 export class ReviewLoopCoordinator {
-  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit, compactionEvidence = { readOpenCodeCompactions, readCodexCompactions }, readFeedback = readPrFeedback, snapshotFeedback = snapshotPrFeedback, notifyHumanReview = sendHumanReviewNotification }) {
+  constructor({ aoe, state, pollPrFeedback = false, codeRabbitQueue, codeRabbitPollInterval = PR_FEEDBACK_INTERVAL_MS, validateCommit = validateHandoffCommit, compactionEvidence = { readOpenCodeCompactions, readCodexCompactions }, readFeedback = readPrFeedback, snapshotFeedback = snapshotPrFeedback, notifyHumanReview = sendHumanReviewNotification, notifyIntervention, eventDrivenInterventions = false }) {
     this.aoe = aoe
     this.state = state
     this.notifyHumanReview = notifyHumanReview
+    this.notifyIntervention = notifyIntervention
+    this.eventDrivenInterventions = eventDrivenInterventions
+    this.interventionMtimes = new Map()
     this.validateCommit = validateCommit
     this.compactionEvidence = compactionEvidence
     this.pollPrFeedback = pollPrFeedback
@@ -56,16 +61,19 @@ export class ReviewLoopCoordinator {
   async processAll() {
     const results = []
     for (const lane of this.state.lanes()) {
-      if (lane.state === "awaiting_human_review") {
+      const directory = join(lane.worktreePath, ".agent-handoff", "human-intervention")
+      const mtime = this.eventDrivenInterventions ? null : await stat(directory).then(value => value.mtimeMs).catch(error => { if (error.code === "ENOENT") return null; throw error })
+      const changed = mtime !== null && this.interventionMtimes.get(lane.worktreePath) !== mtime
+      if (lane.state === "awaiting_human_review" || (this.eventDrivenInterventions && lane.state === "human_review_intervention")) {
         const next = this.nextHumanReviewRecovery.get(lane.worktreePath)
         if (next === undefined) {
           this.nextHumanReviewRecovery.set(lane.worktreePath, Date.now() + HUMAN_REVIEW_RECOVERY_MS)
-          continue
+          if (!changed) continue
         }
-        if (Date.now() < next) continue
+        if (!changed && Date.now() < next) continue
         this.nextHumanReviewRecovery.set(lane.worktreePath, Date.now() + HUMAN_REVIEW_RECOVERY_MS)
       } else this.nextHumanReviewRecovery.delete(lane.worktreePath)
-      results.push(...(await this.processLane(lane)))
+      results.push(...(await this.processLane(lane, { onClaim: () => { if (changed) this.interventionMtimes.set(lane.worktreePath, mtime) } })))
     }
     results.push(...await this.processCodeRabbit())
     return results
@@ -86,13 +94,28 @@ export class ReviewLoopCoordinator {
     }
   }
 
-  async processLane(lane) {
+  async processLane(lane, { onClaim = () => {} } = {}) {
     const token = this.state.claimLane(lane.worktreePath)
     if (!token) return []
+    onClaim()
     const renewal = startClaimRenewal(() => this.state.renewLaneClaim(lane.worktreePath, token))
     try {
       const current = this.state.lane(lane.worktreePath)
-      return current ? await this.dispatchLane(current) : []
+      if (!current) return []
+      const events = await processInterventionEvents({ state: this.state, lane: current, notify: this.notifyIntervention })
+      try {
+        const dispatch = await this.dispatchLane(this.state.lane(lane.worktreePath))
+        return [...events, ...dispatch]
+      } finally {
+        const requests = this.state.interventionRequests(lane.worktreePath)
+        const review = this.state.humanPlanReview(lane.worktreePath)
+        const eventResults = this.state.interventionEventResults(lane.worktreePath)
+        if (requests.length || review || eventResults.length) await writeInterventionSnapshot(lane.worktreePath, {
+          requests: requests.filter(item => item.status === "open").map(item => ({ id: item.id, kind: item.kind, notification: item.notification })),
+          plan: review?.status === "pending" && review.evidence?.commit && review.verdictId ? { commit: review.evidence.commit, verdictId: review.verdictId } : null,
+          events: eventResults,
+        })
+      }
     } finally {
       renewal.stop()
       this.state.releaseLane(lane.worktreePath, token)
@@ -289,7 +312,7 @@ export class ReviewLoopCoordinator {
         if (humanSettings && humanReview?.status === "pending" && humanReview.notification?.status === "sent") {
           const key = `human-review-prompt:${humanReview.verdictId}`
           if (!this.state.hasDispatched(lane.worktreePath, key)) {
-            const prompt = `Review-loop: human approval is required for the reviewed plan at ${humanReview.notification.planUrl}. Wait for the user's explicit approval or feedback here. For approval, capture a short verbatim excerpt containing the approval (at most 280 characters) and the message timestamp if available, then run tars lane approve-plan --worktree ${JSON.stringify(lane.worktreePath)} --plan-commit ${humanReview.evidence.commit} --verdict-id ${humanReview.verdictId} --excerpt <verbatim-excerpt> [--timestamp <ISO-time>]. Do not infer approval. For feedback, run tars lane plan-feedback with the same worktree, plan commit and verdict id and --feedback containing the human's feedback, then revise and commit the plan. Include that exact feedback and an explanation of the revision in every new plan-review handoff for this feedback round; publish with tars handoff publish and increment the round. Wait for reviewer approval before another human review. Do not implement yet.`
+            const prompt = `Review-loop: human approval is required for the reviewed plan at ${humanReview.notification.planUrl}. Wait for the user's explicit approval or feedback here. For approval, capture a short verbatim excerpt containing the approval (at most 280 characters) and the message timestamp if available, then run tars lane resolve-human --outcome approved --worktree ${JSON.stringify(lane.worktreePath)} --plan-commit ${humanReview.evidence.commit} --verdict-id ${humanReview.verdictId} --excerpt <verbatim-excerpt> [--timestamp <ISO-time>]. Do not infer approval. For feedback, run tars lane resolve-human --outcome feedback with the same worktree, plan commit and verdict id and --feedback containing the human's feedback, then check tars lane human-status --worktree ${JSON.stringify(lane.worktreePath)} for the queued event to be applied before revising and committing the plan. Include that exact feedback and an explanation of the revision in every new plan-review handoff for this feedback round; publish with tars handoff publish and increment the round. Wait for reviewer approval before another human review. Do not implement yet.`
             const dispatchId = await this.sendAuthorPrompt(lane, sessionId, prompt)
             this.state.markDispatched(lane.worktreePath, key, { dispatchId, destinationRole: "author" })
           }
@@ -578,8 +601,9 @@ export class ReviewLoopCoordinator {
 
   async sendPrompt(lane, sessionId, prompt, options) {
     const settings = this.state.humanReviewSettings(lane.worktreePath)
+    if (["building", "post_pr_feedback"].includes(lane.phase)) prompt += `\n\nIf you need developer input to proceed, run tars lane request-human --kind input --worktree ${JSON.stringify(lane.worktreePath)} --reason <specific-question-and-context>, then wait. After the developer responds, run tars lane resolve-human --outcome intervened --worktree ${JSON.stringify(lane.worktreePath)} --summary <direction>. Use tars lane human-status --worktree ${JSON.stringify(lane.worktreePath)} to confirm the queued event was applied before continuing.`
     if (settings && ["building", "post_pr_feedback"].includes(lane.phase)) {
-      prompt += `\n\nImplementation-time human-review criteria: ${JSON.stringify(settings.criteria)}. If you discover an intended change matches a criterion that was not covered by the approved plan, stop before making or approving that change. Run tars lane halt-for-human --worktree ${JSON.stringify(lane.worktreePath)} --criterion <name> --reason <explanation>, then report the discovery to the user and wait for manual intervention. Do not switch back to planning automatically.`
+      prompt += `\n\nImplementation-time human-review criteria: ${JSON.stringify(settings.criteria)}. If you discover an intended change matches a criterion that was not covered by the approved plan, stop before making or approving that change. Run tars lane request-human --kind implementation-review --worktree ${JSON.stringify(lane.worktreePath)} --criterion <name> --reason <explanation>, then wait for the developer. After their intervention, run tars lane resolve-human --outcome intervened --worktree ${JSON.stringify(lane.worktreePath)} with a brief --summary and confirm the event was applied using tars lane human-status --worktree ${JSON.stringify(lane.worktreePath)}. Do not switch back to planning automatically.`
     }
     const delivery = lane.investigationCapture === "capture" ? markedDispatch(prompt) : { message: prompt, id: null }
     await this.aoe.send(sessionId, delivery.message, options)

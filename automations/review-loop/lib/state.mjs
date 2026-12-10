@@ -81,6 +81,18 @@ export class StateStore {
         worktree_path TEXT PRIMARY KEY,
         settings_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS human_intervention_requests (
+        worktree_path TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        request_json TEXT NOT NULL,
+        PRIMARY KEY (worktree_path, request_id)
+      );
+      CREATE TABLE IF NOT EXISTS human_intervention_events (
+        worktree_path TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        result TEXT NOT NULL,
+        PRIMARY KEY (worktree_path, event_id)
+      );
       CREATE TABLE IF NOT EXISTS coderabbit_review_requests (
         pr_url TEXT NOT NULL,
         head_sha TEXT NOT NULL,
@@ -236,10 +248,32 @@ export class StateStore {
   }
 
   deleteLane(worktreePath) {
+    this.database.prepare("DELETE FROM human_intervention_events WHERE worktree_path = ?").run(worktreePath)
+    this.database.prepare("DELETE FROM human_intervention_requests WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lane_issues WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_plan_reviews WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_review_settings WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lanes WHERE worktree_path = ?").run(worktreePath)
+  }
+
+  interventionRequests(worktreePath) {
+    return this.database.prepare("SELECT request_json FROM human_intervention_requests WHERE worktree_path = ? ORDER BY rowid").all(worktreePath).map(row => JSON.parse(row.request_json))
+  }
+
+  saveInterventionRequest(worktreePath, request) {
+    this.database.prepare("INSERT INTO human_intervention_requests (worktree_path, request_id, request_json) VALUES (?, ?, ?) ON CONFLICT(worktree_path, request_id) DO UPDATE SET request_json = excluded.request_json").run(worktreePath, request.id, JSON.stringify(request))
+  }
+
+  interventionEventResult(worktreePath, eventId) {
+    return this.database.prepare("SELECT result FROM human_intervention_events WHERE worktree_path = ? AND event_id = ?").get(worktreePath, eventId)?.result
+  }
+
+  interventionEventResults(worktreePath) {
+    return this.database.prepare("SELECT event_id, result FROM human_intervention_events WHERE worktree_path = ? ORDER BY rowid").all(worktreePath).map(row => ({ id: row.event_id, result: row.result }))
+  }
+
+  saveInterventionEventResult(worktreePath, eventId, result) {
+    this.database.prepare("INSERT INTO human_intervention_events (worktree_path, event_id, result) VALUES (?, ?, ?)").run(worktreePath, eventId, result)
   }
 
   humanReviewSettings(worktreePath) {
