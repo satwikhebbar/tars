@@ -37,8 +37,8 @@ changes to the pull request.
    addressed by these code changes yet; first submit the commit through the
    TARS reviewer handoff. If all feedback is response only or declined, finish
    after replying to those threads; do not create an empty commit or handoff.
-   Follow `handoff-review` for metadata. Use values assigned in the current
-   prompt; otherwise recover the workflow and assigned iteration from this
+   Follow `handoff-review` for metadata and live-test verification. Use values
+   assigned in the current prompt or recover the workflow and iteration from this
    lane's handoffs and use the next round after the latest handoff in that
    workflow. Include the thread checklist in the implementation-response body
    so it survives reviewer turns and context compaction. The snapshot provides

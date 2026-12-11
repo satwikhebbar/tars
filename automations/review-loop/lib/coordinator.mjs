@@ -190,10 +190,33 @@ export class ReviewLoopCoordinator {
     // unknown. Do not redispatch its verdict after a crash or failed send.
     if (lane.phase === "compacting") return []
     const results = []
+    let liveTestReview = this.state.liveTestReview(lane.worktreePath)
+    if (!liveTestReview) {
+      // An upgraded watcher can receive a verdict for a response sent before
+      // live-test evidence was saved at dispatch time.
+      const reviewed = events.findLast(event => event.reviewKind === "code" && event.destination === "reviewer" &&
+        matchesCurrentIteration(lane, event) && this.state.hasDispatched(lane.worktreePath, event.key))
+      if (reviewed) liveTestReview = liveTestReviewFor(reviewed, [])
+    }
     for (const event of events) {
       if (this.state.hasDispatched(lane.worktreePath, event.key)) continue
       if (lane.state === "approved" && !event.reopensLane) continue
       if (!matchesCurrentIteration(lane, event)) continue
+      const liveTests = checkLiveTestVerdict(liveTestReview, event)
+      if (liveTests?.review) {
+        liveTestReview = liveTests.review
+        this.state.saveLiveTestReview(lane.worktreePath, liveTestReview)
+      }
+      if (liveTests?.reason) {
+        const sessionId = lane.reviewerSessionId
+        if (!ACTIVE_STATES.has(String(runtimes.get(sessionId)?.state).toLowerCase())) break
+        const target = liveTestReview?.target
+        const prompt = `Review-loop: verdict ${JSON.stringify(event.handoff.metadata.id)} was rejected. ${liveTests.reason} Publish a corrected code-review with a fresh id for the current implementation response${target ? ` ${JSON.stringify(target.id)} (round ${target.round}, iteration ${target.iteration})` : ""}. Use changes_requested for missing live evidence and name the scenarios and behaviors the author should verify.`
+        const dispatchId = await this.sendPrompt(lane, sessionId, prompt)
+        this.state.markDispatched(lane.worktreePath, event.key, { dispatchId, boundaryKind: "rejected", destinationRole: "reviewer" })
+        results.push({ event, action: "live-test-verdict-rejected", reason: liveTests.reason })
+        break
+      }
       const humanSettings = this.state.humanReviewSettings(lane.worktreePath)
       if (humanSettings && event.reviewKind === "plan") {
         const declared = event.handoff.metadata.human_review_criteria
@@ -222,7 +245,7 @@ export class ReviewLoopCoordinator {
             const dispatchId = await this.sendAuthorPrompt(
               lane,
               sessionId,
-              iterationPrompt(lane, event.handoff.metadata.workflow_id, await planVerdictPathFor(lane), nextIteration, event.round + 1),
+              iterationPrompt(lane, event.handoff.metadata.workflow_id, await planVerdictPathFor(lane), nextIteration, event.round + 1) + authorLiveTestPrompt(liveTests?.review?.required),
             )
             this.state.saveLane({ ...lane, state: "implementing", phase: "building", currentIteration: nextIteration })
             this.state.markDispatched(lane.worktreePath, event.key, { dispatchId, destinationRole: "author" })
@@ -375,15 +398,21 @@ export class ReviewLoopCoordinator {
         event.reviewKind === "code" &&
         event.outcome === "changes_requested" &&
         Number.isInteger(lane.reviewBudget)
+      const codeRequest = event.destination === "reviewer" && event.reviewKind === "code"
+      const required = liveTestReview?.required ?? []
+      const liveTestPrompt = codeRequest ? `\n\nRequired live scenarios carried forward: ${JSON.stringify(required)}. Apply the target repo's guide to the cumulative change and list newly required scenario IDs in live_tests_required. For approval, verify the author reported Passed on this commit for every required scenario, including any you add.` : ""
+      const authorVerification = event.reviewKind === "code" ? authorLiveTestPrompt(liveTests?.review?.required) : ""
       const dispatchId = event.destination === "author"
-        ? await this.sendAuthorPrompt(lane, sessionId, `${authorPrompt(lane, event)}${humanSettings && event.reviewKind === "plan" && humanSettings.scheduleSourceVerdictId ? ` Preserve schedule_for: ${humanSettings.scheduleSourceVerdictId} in the next plan-review handoff and ensure the complete schedule and budget remain in the plan.` : ""}${humanSettings && event.reviewKind === "plan" && this.state.humanPlanReview(lane.worktreePath)?.feedback ? ` Include the recorded human feedback verbatim in the handoff: ${this.state.humanPlanReview(lane.worktreePath).feedback.text}` : ""}`)
-        : await this.sendPrompt(lane, sessionId, `${authorPrompt(lane, event)}${humanSettings && event.reviewKind === "plan" ? `\n\nAssess these human-review criteria: ${JSON.stringify(humanSettings.criteria)}. Check the plan's Human Review Impact section and include every matched criterion in a YAML block list named human_review_criteria in your verdict, including any the author missed; omit the field if none match. If schedule_for is present in the request, approve only when the complete iteration schedule and budget in your verdict match those in the plan; otherwise request changes to the plan.` : ""}`)
+        ? await this.sendAuthorPrompt(lane, sessionId, `${authorPrompt(lane, event)}${authorVerification}${humanSettings && event.reviewKind === "plan" && humanSettings.scheduleSourceVerdictId ? ` Preserve schedule_for: ${humanSettings.scheduleSourceVerdictId} in the next plan-review handoff and ensure the complete schedule and budget remain in the plan.` : ""}${humanSettings && event.reviewKind === "plan" && this.state.humanPlanReview(lane.worktreePath)?.feedback ? ` Include the recorded human feedback verbatim in the handoff: ${this.state.humanPlanReview(lane.worktreePath).feedback.text}` : ""}`)
+        : await this.sendPrompt(lane, sessionId, `${authorPrompt(lane, event)}${liveTestPrompt}${humanSettings && event.reviewKind === "plan" ? `\n\nAssess these human-review criteria: ${JSON.stringify(humanSettings.criteria)}. Check the plan's Human Review Impact section and include every matched criterion in a YAML block list named human_review_criteria in your verdict, including any the author missed; omit the field if none match. If schedule_for is present in the request, approve only when the complete iteration schedule and budget in your verdict match those in the plan; otherwise request changes to the plan.` : ""}`)
       this.state.dispatch(lane.worktreePath, event.key, {
         ...lane,
         state: event.destination === "reviewer" ? "reviewing" : event.reviewKind === "plan" ? "planning" : "implementing",
         phase: event.reopensLane ? "post_pr_feedback" : lane.phase,
         ...(consumesBudget ? { reviewBudgetConsumed: (lane.reviewBudgetConsumed ?? 0) + 1 } : {}),
-      }, { dispatchId, destinationRole: event.destination })
+      }, { dispatchId, destinationRole: event.destination }, {
+        liveTestReview: codeRequest ? liveTestReviewFor(event, required) : undefined,
+      })
       results.push({ event, action: `sent:${event.destination === "reviewer" ? lane.reviewerHarness : lane.authorHarness}` })
       break
     }
@@ -422,7 +451,7 @@ export class ReviewLoopCoordinator {
         try {
           const prompt = merged
             ? `Review-loop: PR ${feedback.url} has been merged. Use the close-issue skill to close the issue.`
-            : `Review-loop: PR ${feedback.url} has merge conflicts. Resolve them, validate and commit the resolution, then publish an implementation-response with reopen: true using handoff-review and tars handoff publish. Wait for the TARS reviewer to approve the commit before pushing it to the existing PR.`
+            : `Review-loop: PR ${feedback.url} has merge conflicts. Resolve them, validate and commit the resolution, then publish an implementation-response with reopen: true using handoff-review and tars handoff publish. Wait for the TARS reviewer to approve the commit before pushing it to the existing PR.` + authorLiveTestPrompt(this.state.liveTestReview(worktreePath)?.required)
           const dispatchId = await this.sendAuthorPrompt({ ...lane, phase: "post_pr_feedback" }, authorSessionId, prompt)
           this.state.markDispatched(worktreePath, lifecycleKey, { dispatchId, destinationRole: "author" })
           this.state.saveLane({ ...lane, state: "approved", ...(merged ? {} : { phase: "post_pr_feedback" }), transitionCompaction: merged ? null : { kind: "pr-conflict" } })
@@ -510,7 +539,8 @@ export class ReviewLoopCoordinator {
       if (operation.completedAuthor?.sessionId !== lane.authorSessionId || (operation.completedAuthor?.runtimePid && authorRuntime?.pid && operation.completedAuthor.runtimePid !== authorRuntime.pid)) return fail("author session changed after compaction")
       this.state.saveLane({ ...lane, transitionCompaction: { ...operation, status: "dispatching" } })
       try {
-        const dispatchId = await this.sendAuthorPrompt({ ...lane, phase: "post_pr_feedback" }, lane.authorSessionId, feedbackPrompt(operation.path))
+        const prompt = feedbackPrompt(operation.path) + authorLiveTestPrompt(this.state.liveTestReview(lane.worktreePath)?.required)
+        const dispatchId = await this.sendAuthorPrompt({ ...lane, phase: "post_pr_feedback" }, lane.authorSessionId, prompt)
         this.state.markDispatchedBatch(lane.worktreePath, operation.keys, { dispatchId, destinationRole: "author" })
         this.state.saveLane({ ...lane, state: "approved", phase: "post_pr_feedback", transitionCompaction: null })
       }
@@ -609,6 +639,40 @@ export class ReviewLoopCoordinator {
     await this.aoe.send(sessionId, delivery.message, options)
     return delivery.id
   }
+}
+
+function liveTestReviewFor(request, required) {
+  const { id, workflow_id, head_commit, live_test_results } = request.handoff.metadata
+  return { required, target: {
+    id,
+    workflowId: workflow_id,
+    round: request.round,
+    iteration: request.iteration,
+    commit: head_commit,
+    results: live_test_results,
+  } }
+}
+
+function checkLiveTestVerdict(review, event) {
+  if (event.reviewKind !== "code" || !event.outcome) return null
+  const { live_tests_required, live_tests_retired, responds_to, workflow_id } = event.handoff.metadata
+  const target = review?.target
+  if (live_tests_required === undefined && live_tests_retired === undefined && !review?.required.length && target?.results === undefined) return null
+  if (!target || responds_to !== target.id || workflow_id !== target.workflowId || event.round !== target.round || event.iteration !== target.iteration) {
+    return { reason: "The verdict must name the current reviewed implementation response in responds_to and match its workflow, round, and iteration." }
+  }
+  const retired = new Set(live_tests_retired?.map(row => row.split(" ")[0]))
+  const required = [...new Set([...review.required, ...(live_tests_required ?? [])])].filter(id => !retired.has(id))
+  const missing = required.filter(id => !target.results?.includes(`${id} Passed ${target.commit}`))
+  const reason = event.outcome === "approved" && missing.length
+    ? `Missing author-reported live passes on ${target.commit}: ${missing.join(", ")}.`
+    : null
+  return { review: { ...review, required }, reason }
+}
+
+function authorLiveTestPrompt(required) {
+  if (!required?.length) return ""
+  return `\n\nRequired live scenarios carried forward: ${JSON.stringify(required)}. Run them on the commit you will submit and record each result in live_test_results and ## Verification, as described in handoff-review. If you need developer action to run a required scenario, request human input and wait before submitting.`
 }
 
 function usesSeparateCodexModels(lane) {
@@ -789,7 +853,7 @@ function promptFor(lane, event) {
     return `Review-loop: you are the reviewer. Use the handoff-review skill. Read ${path} and review the requested plan artifact. Write exactly one plan-review-verdict handoff in the lane inbox with created_by: reviewer, workflow_id ${event.handoff.metadata.workflow_id}, round ${event.round}, responds_to ${event.handoff.metadata.id}, and outcome approved, changes_requested, or blocked. For approval, include a positive iteration_count, a numbered Implementation Iterations schedule, and the review budget the implementation may consume: either review_budget <total including PR reserve> or review_budget_per_iteration <allowance>. Allow at least 3 changes_requested retries per iteration plus 3 reserved for PR feedback; the coordinator enforces this minimum. Do not implement the plan or edit implementation files.`
   }
   if (event.destination === "reviewer") {
-    return `Review-loop: you are the reviewer. Use the handoff-review skill. Read ${path}, review immutable commit ${event.handoff.metadata.head_commit}, then write one code-review handoff with created_by: reviewer, workflow_id ${event.handoff.metadata.workflow_id}, round ${event.round}, iteration ${event.iteration}, and outcome approved, changes_requested, or blocked. Do not edit implementation files.`
+    return `Review-loop: you are the reviewer. Use the handoff-review skill. Read ${path}, review immutable commit ${event.handoff.metadata.head_commit}, then write one code-review handoff with created_by: reviewer, workflow_id ${event.handoff.metadata.workflow_id}, round ${event.round}, iteration ${event.iteration}, responds_to ${event.handoff.metadata.id}, and outcome approved, changes_requested, or blocked. Do not edit implementation files.`
   }
   if (event.destination === "terminal" && event.outcome === "approved") {
     if (lane.phase === "post_pr_feedback") {

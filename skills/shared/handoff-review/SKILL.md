@@ -27,15 +27,22 @@ target, or assigned iteration.
 
 ### Implementation response
 
-Use the target repository's live-test selection guide to assess the submitted
-diff when a guide is available (in Kipp, see `docs/live-test-selection.md`).
-Run the scenarios that cover the affected behavior. Under `## Verification`,
-record the affected behavior, selected scenario, exact command, tested commit
-SHA, and result for each check. Use `Passed`, `Failed`, `Blocked`, or
-`Not applicable`. Confirm from the test output that the selected scenario
-actually ran before recording `Passed`. For `Blocked`, give the reason and any
-available deterministic test evidence. Use `Not applicable` when the diff calls
-for no live check. Mark fields that do not apply to a result accordingly.
+Use the target repository's live-test selection guide to assess the cumulative
+change when a guide is available (in Kipp, see `docs/live-test-selection.md`).
+Run the selected and carried-forward scenarios on the commit you will submit.
+Use the repository's scenario IDs. In `live_test_results`, list one result per
+scenario as `<scenario-id> <Passed|Failed|Blocked> <full-commit-sha>`. Under
+`## Verification`, record the affected behavior, scenario, exact command, tested
+SHA, result, and evidence that the named scenario actually ran before marking it
+`Passed`. Use `Not applicable` in prose when no live check applies. A round with
+no new live-test requirements still needs passes for carried-forward scenarios.
+
+When a required run needs developer action, use the human-input flow above.
+Name the scenario, the blocker, and what the developer needs to provide or do.
+Wait, record the intervention, confirm it was applied, and rerun before
+submitting. Describe any blocker and available deterministic evidence in
+`## Verification`. A human response or deterministic pass leaves the live
+requirement open until the required scenario passes.
 
 ```markdown
 ---
@@ -49,6 +56,9 @@ round: <round>
 iteration: <iteration>
 # Include for feedback on an already-approved pull request:
 reopen: true
+# When live scenarios apply, list one result per scenario.
+live_test_results:
+  - '<scenario-id> Passed <full-commit-sha>'
 # tars handoff publish inserts head_commit from Git HEAD.
 cleanup: archive
 ---

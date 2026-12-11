@@ -28,6 +28,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
   const allHandoffs = await readAllHandoffs(worktreePath)
   const events = handoffs.map(classifyEvent).filter(Boolean).sort(compareEvents)
   const dispatched = state.dispatchedEvents(worktreePath)
+  const dispatchRecords = state.dispatchRecords(worktreePath)
   const laneLimit = (event, options = {}) => laneLimitViolation(lane, event, { ...options, roundBase: state.humanReviewSettings(worktreePath)?.roundBase ?? 0 })
   const sessions = await aoe.listSessions()
   const runtime = await aoe.runtimeSessions({ includeDead: true })
@@ -177,6 +178,7 @@ export async function analyzeLane({ aoe, state, worktreePath }) {
   const unconfirmed = events.filter(
     (event) =>
       dispatched.has(event.key) &&
+      dispatchRecords.get(event.key)?.boundaryKind !== "rejected" &&
       // Terminal blockers are recorded decisions, not prompts awaiting an agent.
       event.outcome !== "blocked" &&
       matchesCurrentIteration(lane, event) &&

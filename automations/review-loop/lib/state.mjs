@@ -81,6 +81,10 @@ export class StateStore {
         worktree_path TEXT PRIMARY KEY,
         settings_json TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS live_test_reviews (
+        worktree_path TEXT PRIMARY KEY,
+        review_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS human_intervention_requests (
         worktree_path TEXT NOT NULL,
         request_id TEXT NOT NULL,
@@ -248,12 +252,22 @@ export class StateStore {
   }
 
   deleteLane(worktreePath) {
+    this.database.prepare("DELETE FROM live_test_reviews WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_intervention_events WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_intervention_requests WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lane_issues WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_plan_reviews WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_review_settings WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lanes WHERE worktree_path = ?").run(worktreePath)
+  }
+
+  liveTestReview(worktreePath) {
+    const row = this.database.prepare("SELECT review_json FROM live_test_reviews WHERE worktree_path = ?").get(worktreePath)
+    return row ? JSON.parse(row.review_json) : null
+  }
+
+  saveLiveTestReview(worktreePath, review) {
+    this.database.prepare("INSERT INTO live_test_reviews (worktree_path, review_json) VALUES (?, ?) ON CONFLICT(worktree_path) DO UPDATE SET review_json = excluded.review_json").run(worktreePath, JSON.stringify(review))
   }
 
   interventionRequests(worktreePath) {
@@ -414,7 +428,7 @@ export class StateStore {
    * together or roll back together, so recovery can never observe an event
    * journaled as dispatched without the lane state its dispatch recorded.
    */
-  dispatch(worktreePath, eventKey, lane, metadata, { replaceCommand = false } = {}) {
+  dispatch(worktreePath, eventKey, lane, metadata, { replaceCommand = false, liveTestReview } = {}) {
     this.database.exec("BEGIN IMMEDIATE")
     try {
       if (replaceCommand) {
@@ -422,6 +436,7 @@ export class StateStore {
       }
       this.markDispatched(worktreePath, eventKey, metadata)
       this.saveLane(lane)
+      if (liveTestReview) this.saveLiveTestReview(worktreePath, liveTestReview)
       this.database.exec("COMMIT")
     } catch (error) {
       this.database.exec("ROLLBACK")

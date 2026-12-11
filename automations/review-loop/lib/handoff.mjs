@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises"
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/
 const WORKFLOW_TYPES = new Set(["plan-review", "plan-review-verdict", "implementation-response", "code-review"])
+const SCENARIO_ID = /^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/
+const LIVE_TEST_RESULT = /^([A-Za-z0-9][A-Za-z0-9_.:/-]*) (Passed|Failed|Blocked) ([0-9a-f]{40}|[0-9a-f]{64})$/
 
 /** Reads the deliberately small YAML subset used by the agent handoff protocol. */
 export async function readHandoff(path) {
@@ -62,6 +64,29 @@ export function validateWorkflowHandoff(handoff, { requiresReopen = false } = {}
   if (metadata.type === "implementation-response" && (typeof metadata.head_commit !== "string" || !metadata.head_commit.trim())) errors.push("missing head_commit")
   if (requiresReopen && metadata.type === "implementation-response" && metadata.reopen !== true) errors.push("approved lane requires reopen: true")
   if (["plan-review-verdict", "code-review"].includes(metadata.type) && !["approved", "changes_requested", "blocked"].includes(metadata.outcome)) errors.push("missing valid outcome")
+  if (metadata.live_test_results !== undefined) {
+    if (metadata.type !== "implementation-response" || !Array.isArray(metadata.live_test_results) ||
+        metadata.live_test_results.some(value => typeof value !== "string" || !LIVE_TEST_RESULT.test(value))) {
+      errors.push("live_test_results must be an implementation-response list of '<scenario-id> <Passed|Failed|Blocked> <full-commit-sha>'")
+    } else if (new Set(metadata.live_test_results.map(value => value.split(" ")[0])).size !== metadata.live_test_results.length) {
+      errors.push("live_test_results must contain at most one result per scenario")
+    }
+  }
+  const { live_tests_required: required, live_tests_retired: retired } = metadata
+  if ((required !== undefined || retired !== undefined) &&
+      (metadata.type !== "code-review" || typeof metadata.responds_to !== "string" || !metadata.responds_to.trim())) {
+    errors.push("live-test requirements and retirements require a code-review with responds_to")
+  }
+  if (required !== undefined && (!Array.isArray(required) || required.some(id => typeof id !== "string" || !SCENARIO_ID.test(id)))) {
+    errors.push("live_tests_required must be a block list of scenario IDs")
+  }
+  const retiredIds = Array.isArray(retired) ? retired.map(value => typeof value === "string" ? value.match(/^(\S+) \S.*$/)?.[1] : null) : null
+  if (retired !== undefined && (!retiredIds || retiredIds.some(id => !id || !SCENARIO_ID.test(id)))) {
+    errors.push("live_tests_retired must be a block list of '<scenario-id> <reason>'")
+  }
+  if (Array.isArray(required) && retiredIds?.some(id => required.includes(id))) {
+    errors.push("a live scenario cannot be required and retired in the same verdict")
+  }
   if (metadata.type === "plan-review-verdict" && metadata.outcome === "approved") {
     const hasBudget =
       (Number.isInteger(metadata.review_budget) && metadata.review_budget > 0) ||

@@ -131,6 +131,76 @@ test("a pending human decision prevents an approved reviewer verdict from starti
   assert.equal((await restarted.processAll())[0].action, "awaiting-human-plan-review")
 })
 
+test("live-test requirements survive rejected approval, archived handoffs, and a watcher restart", async (t) => {
+  const { worktree, state, aoe, coordinator } = await laneFixture()
+  t.after(() => state.close())
+  state.saveLane({ ...state.lane(worktree), phase: "building", planning: "not_required", reviewBudget: 6 })
+  const first = "a".repeat(40)
+  const second = "b".repeat(40)
+  const scenarios = ["workflow-sanity:linkedin", "workflow-sanity:notes", "workflow-sanity:calendar"]
+  const submit = (round, sha, results) => writeWorkflowHandoff(worktree, `inbox/response-${round}.md`,
+    `id: response-${round}\ntype: implementation-response\ncreated_by: author\nworkflow_id: 104\nround: ${round}\nhead_commit: ${sha}${results}`)
+  const verdict = (id, round, outcome, fields = "", respondsTo = `response-${round}`) => writeWorkflowHandoff(worktree, `inbox/${id}.md`,
+    `id: ${id}\ntype: code-review\ncreated_by: reviewer\nworkflow_id: 104\nround: ${round}\nresponds_to: ${respondsTo}\noutcome: ${outcome}${fields}`)
+  const results = (rows) => `\nlive_test_results:\n${rows.map(row => `  - '${row}'`).join("\n")}`
+
+  await submit(1, first, results([`${scenarios[0]} Blocked ${first}`, `${scenarios[1]} Failed ${first}`]))
+  assert.equal((await coordinator.processAll())[0].action, "sent:codex")
+  await verdict("rejected-1", 1, "approved", `\nlive_tests_required:\n${scenarios.map(id => `  - ${id}`).join("\n")}`)
+  const [rejection] = await coordinator.processAll()
+  assert.equal(rejection.action, "live-test-verdict-rejected")
+  assert.equal(rejection.reason, `Missing author-reported live passes on ${first}: ${scenarios.join(", ")}.`)
+  assert.equal(aoe.sent.at(-1).sessionId, "codex-1")
+  assert.equal(state.lane(worktree).state, "reviewing")
+  assert.equal(state.lane(worktree).reviewBudgetConsumed, 0)
+  assert.deepEqual(await coordinator.processAll(), [])
+
+  await verdict("request-tests", 1, "changes_requested")
+  assert.equal((await coordinator.processAll())[0].action, "sent:opencode")
+  assert.match(aoe.sent.at(-1).message, /workflow-sanity:calendar.*request human input and wait/s)
+  assert.equal(state.lane(worktree).reviewBudgetConsumed, 1)
+  await mkdir(join(worktree, ".agent-handoff", "archive"))
+  await rename(join(worktree, ".agent-handoff/inbox/rejected-1.md"), join(worktree, ".agent-handoff/archive/rejected-1.md"))
+  state.close()
+  await state.open()
+  const restarted = new ReviewLoopCoordinator({ aoe, state, validateCommit: async () => [] })
+
+  await submit(2, second, results(scenarios.map(id => `${id} Passed ${first}`)))
+  assert.equal((await restarted.processAll())[0].action, "sent:codex")
+  await verdict("wrong-target", 2, "approved", "", "response-1")
+  assert.match((await restarted.processAll())[0].reason, /must name the current reviewed implementation response/)
+  await verdict("rejected-2", 2, "approved")
+  assert.equal((await restarted.processAll())[0].reason, `Missing author-reported live passes on ${second}: ${scenarios.join(", ")}.`)
+  await verdict("retry-tests", 2, "changes_requested")
+  assert.equal((await restarted.processAll())[0].action, "sent:opencode")
+
+  await submit(3, second, results(scenarios.map(id => `${id} Passed ${second}`)))
+  assert.equal((await restarted.processAll())[0].action, "sent:codex")
+  await verdict("verified", 3, "approved")
+  assert.equal((await restarted.processAll())[0].action, "approved")
+  assert.equal(state.lane(worktree).state, "approved")
+  assert.match(aoe.sent.at(-1).message, /push the approved branch/i)
+})
+
+test("a watcher upgrade enforces requirements on an already-dispatched implementation response", async (t) => {
+  const { worktree, state, coordinator } = await laneFixture()
+  t.after(() => state.close())
+  const sha = "c".repeat(40)
+  state.saveLane({ ...state.lane(worktree), state: "reviewing", phase: "building", planning: "not_required" })
+  await writeWorkflowHandoff(worktree, "done/response.md",
+    `id: response\ntype: implementation-response\nworkflow_id: 104\nround: 1\nhead_commit: ${sha}`)
+  state.markDispatched(worktree, `implementation:response:${sha}`)
+  await writeWorkflowHandoff(worktree, "inbox/early-approval.md",
+    "id: early-approval\ntype: code-review\nworkflow_id: 104\nround: 1\nresponds_to: response\noutcome: approved\nlive_tests_required:\n  - workflow-sanity:notes")
+  assert.equal((await coordinator.processAll())[0].reason, `Missing author-reported live passes on ${sha}: workflow-sanity:notes.`)
+  assert.equal(state.lane(worktree).state, "reviewing")
+
+  await writeWorkflowHandoff(worktree, "inbox/retired-check.md",
+    "id: retired-check\ntype: code-review\nworkflow_id: 104\nround: 1\nresponds_to: response\noutcome: approved\nlive_tests_retired:\n  - 'workflow-sanity:notes The submitted diff no longer changes the Notes workflow.'")
+  assert.equal((await coordinator.processAll())[0].action, "approved")
+  assert.deepEqual(state.liveTestReview(worktree).required, [])
+})
+
 test("Codex switches models only on plan approval and waits for confirmation", async (t) => {
   const { worktree, state, aoe, coordinator } = await laneFixture({ authorHarness: "codex" })
   t.after(() => state.close())

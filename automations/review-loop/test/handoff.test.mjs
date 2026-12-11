@@ -41,6 +41,22 @@ test("enforces type-specific workflow metadata", () => {
   assert.deepEqual(validateWorkflowHandoff(handoff({ ...base, type: "plan-review-verdict", outcome: "approved" })), ["approved plan verdict requires positive iteration_count and review_budget or review_budget_per_iteration"])
 })
 
+test("validates live results and reviewer-declared requirements", () => {
+  const sha = "a".repeat(40)
+  const result = `meal:R01/R04 Passed ${sha}`
+  const response = { ...base, type: "implementation-response", head_commit: sha }
+  assert.deepEqual(validateWorkflowHandoff(handoff({ ...response, live_test_results: [result] })), [])
+  for (const invalid of [["meal:R01/R04 Passed abc"], [result, `meal:R01/R04 Failed ${sha}`], result]) {
+    assert.match(validateWorkflowHandoff(handoff({ ...response, live_test_results: invalid }))[0], /live_test_results/)
+  }
+  const review = { ...base, type: "code-review", outcome: "changes_requested", live_tests_required: ["meal:R01/R04"] }
+  assert.match(validateWorkflowHandoff(handoff(review))[0], /responds_to/)
+  assert.deepEqual(validateWorkflowHandoff(handoff({ ...review, responds_to: "author-handoff" })), [])
+  const retirement = { ...review, responds_to: "author-handoff", live_tests_required: undefined }
+  assert.match(validateWorkflowHandoff(handoff({ ...retirement, live_tests_retired: ["meal:R01/R04"] }))[0], /reason/)
+  assert.deepEqual(validateWorkflowHandoff(handoff({ ...retirement, live_tests_retired: ["meal:R01/R04 The behavior was removed."] })), [])
+})
+
 test("approved plan verdicts require a review budget in one of its two forms", () => {
   const approved = { ...base, type: "plan-review-verdict", outcome: "approved", iteration_count: 3 }
   assert.deepEqual(validateWorkflowHandoff(handoff(approved)), ["approved plan verdict requires positive iteration_count and review_budget or review_budget_per_iteration"])

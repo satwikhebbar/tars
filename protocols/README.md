@@ -49,3 +49,25 @@ TARS treats `.agent-handoff/` as the durable event log:
    threads.
 
 Queue state, AoE session IDs, and handoff contents stay outside TARS.
+
+## Live-test approval
+
+The target repository defines scenario IDs and selection rules. IDs are
+case-sensitive and use letters, digits, `.`, `_`, `:`, `/`, and `-`, starting
+with a letter or digit. The review protocol uses YAML block lists:
+
+- An `implementation-response` can include `live_test_results` with one scalar
+  per scenario, such as `'workflow:notes Passed <full-commit-sha>'`. Valid
+  statuses are `Passed`, `Failed`, and `Blocked`. Keep the command, affected
+  behavior, and evidence of execution in `## Verification`.
+- A `code-review` adds scenario IDs via `live_tests_required`. It can remove an
+  obsolete or superseded requirement via `live_tests_retired`, with each entry
+  written as `'<scenario-id> <reason>'`. The verdict names the reviewed response
+  in `responds_to`.
+
+TARS saves the required IDs across rounds and iterations and matches a verdict
+with the response it dispatched to the reviewer. It accepts approval only when
+each required ID has an author-reported pass for that response's `head_commit`.
+TARS returns a rejected verdict to the reviewer for correction without advancing
+the lane or consuming a review retry. The author uses `tars lane request-human
+--kind input` when developer action is needed to run a required scenario.
