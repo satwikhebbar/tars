@@ -10,7 +10,7 @@ export async function prepareHarnessPreflight(harness, { model, validateModels =
   const directory = await realpath(await mkdtemp(join(process.env.TMPDIR ?? "/tmp", "tars-lane-namer-")))
   const classifierHarness = { ...harness, launchArgs: harness.key === "opencode" ? ["--pure"] : catalogArgs(harness) }
   try {
-    await validateModels([{ harness: classifierHarness, model, role: "classifier" }], { cwd: directory })
+    await validateModels([{ harness: classifierHarness, model, role: "classifier" }], { cwd: directory, codexInteractive: false })
   } catch (error) {
     await rm(directory, { recursive: true, force: true })
     throw new Error(`${error.message} The classifier runs in an isolated temporary directory${harness.key === "opencode" ? " with --pure (no external plugins)" : ""}. Set --classifier-model to a model available there, or configure harnesses.${harness.key}.defaults.classifier.model.`, { cause: error })

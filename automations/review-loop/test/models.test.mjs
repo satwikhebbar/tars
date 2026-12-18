@@ -37,13 +37,19 @@ test("validates syntax without imposing a model allowlist on other providers", a
   await assert.rejects(assertLaneModels([entry("author", "gpt-6-luna")], { readCatalog: async () => { throw new Error("unavailable") } }), /unavailable/)
 })
 
-async function fixture(t, { account = "chatgpt", provider = "openai", mode = "normal", configuredModel = null } = {}) {
+async function fixture(t, { account = "chatgpt", provider = "openai", mode = "normal", configuredModel = null, daemon, secondModel = "gpt-6.1-sol" } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "tars-models-"))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const command = join(directory, "codex"), log = join(directory, "calls.jsonl")
   await writeFile(command, `#!${process.execPath}
 const fs = require("node:fs"), rl = require("node:readline").createInterface({ input: process.stdin });
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2) }) + "\\n");
+if (process.argv.slice(2).join(" ") === "app-server daemon version") {
+  const daemon = ${JSON.stringify(daemon ?? null)};
+  if (daemon) console.log(JSON.stringify(daemon));
+  else { console.error("error: unrecognized subcommand 'daemon'"); process.exitCode = 2; }
+  rl.close();
+}
 rl.on("line", line => {
   const m = JSON.parse(line);
   fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(m) + "\\n");
@@ -55,7 +61,7 @@ rl.on("line", line => {
   if (m.method === "initialize") result = {};
   else if (m.method === "config/read") result = {config:{model_provider:${JSON.stringify(provider)},model:${JSON.stringify(configuredModel)}}};
   else if (m.method === "account/read") result = {account:{type:${JSON.stringify(account)}}};
-  else if (m.method === "model/list") result = ${JSON.stringify(mode)} === "invalid" ? {data:[{}]} : {data:[{id:"picker-id",model:m.params.cursor ? "gpt-6.1-sol" : "gpt-6-luna",hidden:true,isDefault:Boolean(m.params.cursor)}],nextCursor:m.params.cursor ? null : "page2"};
+  else if (m.method === "model/list") result = ${JSON.stringify(mode)} === "invalid" ? {data:[{}]} : {data:[{id:"picker-id",model:m.params.cursor ? ${JSON.stringify(secondModel)} : "gpt-6-luna",hidden:true,isDefault:Boolean(m.params.cursor)}],nextCursor:m.params.cursor ? null : "page2"};
   else throw Error("Unexpected RPC " + m.method);
   console.log(JSON.stringify({id:m.id,result}));
 });
@@ -127,6 +133,35 @@ test("lane start rejects an unknown bare reviewer ID before issue lookup or AoE"
     return true
   })
   assert.match(await readFile(f.log, "utf8"), /model\/list/)
+})
+
+test("lane start rejects models offered by the CLI but missing from the running daemon before issue lookup or AoE", async (t) => {
+  const old = await fixture(t)
+  const daemon = { status: "running", cliVersion: "0.178.0", appServerVersion: "0.158.0", managedCodexVersion: "0.158.0", managedCodexPath: old.command }
+  const current = await fixture(t, { daemon, secondModel: "gpt-6.2-sol" })
+  assert.ok((await current.read()).includes("gpt-6.2-sol"))
+  await writeFile(current.log, "")
+  const config = join(current.directory, "config.json")
+  await writeFile(config, "{}")
+  const cli = new URL("../cli.mjs", import.meta.url).pathname
+  const baseArgs = [cli, "lane", "start", "--repo", current.directory, "--issue", "100", "--author", "codex", "--reviewer", "codex", "--config", config, "--state", join(current.directory, "state.sqlite")]
+  for (const [role, flag] of [["author", "--author-model"], ["reviewer", "--reviewer-model"], ["planning", "--plan-model"]]) {
+    await assert.rejects(exec(process.execPath, [...baseArgs, flag, "gpt-6.2-sol"], { env: { ...process.env, PATH: current.directory } }), (error) => {
+      assert.match(error.stderr, new RegExp(`${role} model 'gpt-6.2-sol'.*gpt-6.1-sol`))
+      assert.match(error.stderr, /codex app-server daemon version/)
+      assert.doesNotMatch(error.stderr, /lane preflight:|spawn gh|spawn aoe/)
+      assert.doesNotMatch(error.stdout, /started:/)
+      return true
+    })
+  }
+  const calls = (await readFile(current.log, "utf8")).trim().split("\n").map(JSON.parse)
+  assert.deepEqual(calls.map(({ args }) => args), Array.from({ length: 3 }, () => ["app-server", "daemon", "version"]))
+  assert.match(await readFile(old.log, "utf8"), /model\/list/)
+
+  await writeFile(current.log, "")
+  await assertLaneModels([entry("classifier", "gpt-6.2-sol")], { codexInteractive: false, readCatalog: current.read })
+  await assertLaneModels([{ ...entry("author", "gpt-6.2-sol"), harness: { key: "codex", launchArgs: ["--no-daemon"] } }], { readCatalog: current.read })
+  assert.doesNotMatch(await readFile(current.log, "utf8"), /"daemon","version"/)
 })
 
 async function openCodeFixture(t, { output = "custom/coding-alias\nopenrouter/anthropic/claude-model:free\n", pureOutput = output, mode = "normal" } = {}) {

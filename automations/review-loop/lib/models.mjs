@@ -1,11 +1,12 @@
 import { execFile, spawn } from "node:child_process"
+import { isAbsolute } from "node:path"
 import { createInterface } from "node:readline"
 import { promisify, stripVTControlCharacters } from "node:util"
 
 const execFileAsync = promisify(execFile)
 
 /** Validate resolved CLI/config values before classification or lane creation. */
-export async function assertLaneModels(entries, { cwd, readCatalog = readCodexCatalog, readOpenCode = readOpenCodeCatalog } = {}) {
+export async function assertLaneModels(entries, { cwd, codexInteractive = true, readCatalog = readCodexCatalog, readOpenCode = readOpenCodeCatalog } = {}) {
   const selected = entries.filter(({ model }) => model !== undefined)
   for (const { harness, model, role } of selected) {
     if (typeof model !== "string" || !model || /\s|[\x00-\x1f\x7f]/.test(model) || model.startsWith("-")) {
@@ -21,13 +22,18 @@ export async function assertLaneModels(entries, { cwd, readCatalog = readCodexCa
   const catalogs = new Map()
   for (const { harness, model, role } of selected) {
     if (!["codex", "opencode"].includes(harness.key)) continue
-    const key = JSON.stringify([harness.key, catalogArgs(harness)])
-    if (!catalogs.has(key)) catalogs.set(key, await (harness.key === "codex" ? readCatalog : readOpenCode)({ cwd, harness }))
+    const interactive = harness.key === "codex" && codexInteractive && usesLocalCodexDaemon(harness)
+    const key = JSON.stringify([harness.key, catalogArgs(harness), interactive])
+    if (!catalogs.has(key)) {
+      const catalog = harness.key === "codex" ? await readCatalog({ cwd, harness, interactive }) : await readOpenCode({ cwd, harness })
+      catalogs.set(key, catalog)
+    }
     const catalog = catalogs.get(key)
     // API keys and custom Codex providers can use models outside its picker.
     if (!catalog || catalog.includes(model)) continue
     if (harness.key === "codex") {
-      throw new Error(`${role} model '${model}' is not in Codex's ChatGPT model catalog. Available model IDs: ${catalog.join(", ")}. Choose an ID shown by Codex /model.`)
+      const daemonHint = interactive ? " If the CLI and daemon versions differ in 'codex app-server daemon version', update the daemon separately." : ""
+      throw new Error(`${role} model '${model}' is not in Codex's ChatGPT model catalog. Available model IDs: ${catalog.join(", ")}. Choose an ID shown by Codex /model.${daemonHint}`)
     }
     const provider = model.slice(0, model.indexOf("/"))
     const available = catalog.filter((id) => id.startsWith(`${provider}/`))
@@ -36,6 +42,40 @@ export async function assertLaneModels(entries, { cwd, readCatalog = readCodexCa
       : `Provider '${provider}' is unavailable in this configuration (not connected, disabled, or has no enabled models).`
     throw new Error(`${role} OpenCode model '${model}' is unavailable. ${detail} Run 'opencode models ${provider}' in ${cwd ?? "the target directory"} with the same environment${catalogArgs(harness).includes("--pure") ? " and --pure" : ""}; connect/configure the provider or run 'opencode models --refresh' if the catalog is stale.`)
   }
+}
+
+function usesLocalCodexDaemon(harness) {
+  // Codex uses its embedded server for explicit profiles and provider/config overrides.
+  const args = harness?.launchArgs ?? []
+  return !process.env.CODEX_EXEC_SERVER_URL && !catalogArgs(harness).length
+    && !args.some((arg) => ["--no-daemon", "--strict-config", "--cloud", "--oss", "--remote"].includes(arg) || arg.startsWith("--remote="))
+}
+
+async function codexDaemonCommand({ command, cwd, timeoutMs }) {
+  let status
+  try {
+    const query = execFileAsync(command, ["app-server", "daemon", "version"], { cwd, timeout: timeoutMs, killSignal: "SIGKILL" })
+    query.child.stdin.end()
+    const { stdout } = await query
+    status = JSON.parse(stdout)
+  } catch (error) {
+    const stderr = error.stderr ?? ""
+    if (/unrecognized subcommand ['"](?:daemon|version)['"]/i.test(stderr)
+      || (/failed to connect/i.test(stderr) && /no such file or directory|connection refused|os error (?:2|61|111)\b/i.test(stderr))) {
+      return command
+    }
+    throw new Error("Cannot validate Codex models: could not check the background server. Run 'codex app-server daemon version' to inspect it.", { cause: error })
+  }
+  if (status?.status === "stopped") return command
+  if (status?.status !== "running" || !status.appServerVersion) {
+    throw new Error("Cannot validate Codex models: Codex did not report the running daemon version. Run 'codex app-server daemon version' to inspect it.")
+  }
+  if (status.appServerVersion === status.cliVersion) return command
+  if (status.appServerVersion !== status.managedCodexVersion || typeof status.managedCodexPath !== "string" || !isAbsolute(status.managedCodexPath)) {
+    throw new Error(`Cannot validate Codex models with running daemon ${status.appServerVersion}: the installed daemon package does not match it. Run 'codex app-server daemon version' to inspect it.`)
+  }
+  // Query the matching binary in the target directory without modifying the shared daemon.
+  return status.managedCodexPath
 }
 
 /** Only configuration-affecting flags, never model/session/TUI arguments. */
@@ -78,14 +118,15 @@ export async function readCodexCatalog(options) {
 }
 
 export async function readCodexDefaultModel(options) {
-  const { defaultModel } = await readCodexModels({ ...options, resolveDefault: true })
+  const { defaultModel } = await readCodexModels({ ...options, interactive: usesLocalCodexDaemon(options?.harness), resolveDefault: true })
   if (!defaultModel) throw new Error("Cannot resolve Codex's default implementation model. Set --author-model or configure the Codex author model in TARS.")
   return defaultModel
 }
 
-async function readCodexModels({ cwd, harness, timeoutMs = 10_000, command = "codex", resolveDefault = false } = {}) {
+async function readCodexModels({ cwd, harness, timeoutMs = 10_000, command = "codex", interactive = false, resolveDefault = false } = {}) {
   const args = catalogArgs(harness)
-  const child = spawn(command, [...args, "app-server"], { cwd, stdio: ["pipe", "pipe", "pipe"] })
+  const executable = interactive ? await codexDaemonCommand({ command, cwd, timeoutMs }) : command
+  const child = spawn(executable, [...args, "app-server"], { cwd, stdio: ["pipe", "pipe", "pipe"] })
   const lines = createInterface({ input: child.stdout })
   const pending = new Map()
   let nextId = 0

@@ -183,12 +183,21 @@ This includes configured custom providers, model aliases, plugins and model
 filters; nested IDs such as `openrouter/anthropic/claude-model` stay intact.
 The command inherits the environment and relevant harness launch options.
 TARS also checks explicit/configured Codex selections against its catalog when
-signed in with ChatGPT and using the OpenAI provider. API-key/custom-provider
-Codex models and other harnesses receive syntax checks only.
+signed in with ChatGPT and using the OpenAI provider. Interactive lanes check
+the version reported by the running local Codex daemon when the launch uses
+it. Classification uses the standalone CLI's catalog because it runs through
+`codex exec`. API-key/custom-provider Codex models and other harnesses receive
+syntax checks only.
 Catalog failures stop startup. TARS does not automatically refresh catalogs;
 run `opencode models --refresh` yourself if OpenCode's catalog is stale.
 Catalog membership cannot guarantee remote permissions, quota or endpoint health.
 Omitting a model lets the harness choose its default.
+
+Codex owns its shared background app server. Use `codex app-server daemon
+version` to compare the CLI and daemon versions, and `codex app-server daemon
+update` to upgrade the daemon. For a daemon startup failure after removing its
+original worktree, run `codex app-server daemon restart` from a stable directory.
+Updates and restarts can interrupt other Codex sessions.
 
 Classification runs through the author harness in a temporary directory.
 Classifier model precedence is `--classifier-model`, then the configured
