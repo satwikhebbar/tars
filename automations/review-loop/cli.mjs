@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url"
 import { parseArgs, promisify } from "node:util"
 import { DatabaseSync } from "node:sqlite"
 import { AoeClient, createPair, discoverPair, findActiveWorktreeSession, validatePair } from "./lib/aoe.mjs"
-import { assertHarnessAvailable, loadHarnessConfig, loadLaneConfig, provisionConfiguredWorktreeFiles, provisionWorktreeHarnessRequirements, resolveHarness, resolveHarnessModel } from "./lib/harnesses.mjs"
+import { CloveClient } from "./lib/clove.mjs"
+import { assertHarnessAvailable, loadHarnessConfig, loadLaneConfig, provisionConfiguredWorktreeFiles, provisionWorktreeHarnessRequirements, resolveHarness, resolveHarnessModel, workspaceProvider } from "./lib/harnesses.mjs"
 import { ReviewLoopCoordinator } from "./lib/coordinator.mjs"
 import { CodeRabbitReviewQueue } from "./lib/coderabbit.mjs"
 import { PR_FEEDBACK_INTERVAL_MS } from "./lib/pr-feedback.mjs"
@@ -329,6 +330,8 @@ async function launch({ values, state }) {
   const issueNumber = positiveInteger(values.issue, undefined, "--issue")
   const repoPath = await realpath(values.repo)
   const config = await loadLaneConfig({ repoPath, configPath: values.config })
+  const provider = workspaceProvider(config)
+  const clove = provider === "clove" ? new CloveClient() : null
   const humanReviewCriteria = await loadHumanReviewCriteria(repoPath)
   const roles = rolesFor(values, config)
   const investigationCapture = resolveInvestigation(values.investigate)
@@ -385,6 +388,7 @@ async function launch({ values, state }) {
         planningReason,
         authorModel, reviewerModel, planModel, roles,
         investigationCapture, humanReviewCriteria,
+        clove,
         provision: async (worktreePath) => {
           await Promise.all([provisionWorktreeHarnessRequirements({ root: ROOT, harness: roles.author, worktreePath }), provisionWorktreeHarnessRequirements({ root: ROOT, harness: roles.reviewer, worktreePath })])
           await provisionConfiguredWorktreeFiles({ config, repoPath, worktreePath })
@@ -402,7 +406,7 @@ async function close({ values, state }) {
   if (values.worktree && values.issue) throw new Error("Specify either --worktree <path> or --issue <number>, not both.")
   if (!values.worktree && !values.issue) throw new Error("lane close requires --worktree <path> or --issue <number>")
   const worktreePath = values.worktree
-    ? await realpath(values.worktree)
+    ? await realpath(values.worktree).catch((error) => { if (error.code === "ENOENT") return resolve(values.worktree); throw error })
     : worktreeForIssue(state, positiveInteger(values.issue, undefined, "--issue"))
   await closeLane({ aoe: laneAoe(new AoeClient()), state, worktreePath, force: values.force })
   console.log(`closed: ${worktreePath}`)
@@ -589,10 +593,12 @@ async function selectPair(aoe, worktreePath, values, roles) {
 }
 
 function printStatus(state) {
-  for (const lane of state.lanes()) {
+  for (const lane of state.allLanes()) {
+    const owner = state.cloveWorkspace(lane.worktreePath)
+    if ((!lane.authorSessionId || !lane.reviewerSessionId) && !owner) continue
     const review = state.humanPlanReview(lane.worktreePath)
     const intervention = state.interventionRequests(lane.worktreePath).find(item => item.status === "open")
-    console.log(`${lane.worktreePath}\t${lane.state}\t${lane.planning}\t${lane.planningSource}\t${lane.planningReason ?? "-"}\t${lane.authorHarness}\t${lane.authorSessionId}\t${lane.reviewerHarness}\t${lane.reviewerSessionId}${review ? `\thuman-review=${review.status}\tplan=${review.evidence.commit}\tverdict=${review.verdictId}\tnotification=${review.notification?.status ?? "not-sent"}` : ""}${intervention ? `\thuman-input=${intervention.id}\treason=${intervention.reason}\tnotification=${intervention.notification?.status}` : ""}`)
+    console.log(`${lane.worktreePath}\t${lane.state}\t${lane.planning}\t${lane.planningSource}\t${lane.planningReason ?? "-"}\t${lane.authorHarness}\t${lane.authorSessionId}\t${lane.reviewerHarness}\t${lane.reviewerSessionId}${owner ? `\tworkspace=clove\tworkspace-phase=${owner.phase}${owner.phase !== "ready" ? " (retry lane close)" : ""}` : ""}${review ? `\thuman-review=${review.status}\tplan=${review.evidence.commit}\tverdict=${review.verdictId}\tnotification=${review.notification?.status ?? "not-sent"}` : ""}${intervention ? `\thuman-input=${intervention.id}\treason=${intervention.reason}\tnotification=${intervention.notification?.status}` : ""}`)
   }
 }
 

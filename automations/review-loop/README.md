@@ -298,6 +298,17 @@ session together with its managed worktree and local branch. It only accepts an
 `approved` registered lane, refuses a worktree shared with unrelated AoE
 sessions, and retains the lane record if AoE cannot complete cleanup.
 
+For a repository configured with `"workspaceProvider": "clove"`, TARS
+attaches the sessions to a Clove workspace and asks Clove to remove it. Clove
+must be installed and initialized, and currently this integration uses Clove's
+macOS `--path` interface. Shared setup and copying belong in `.clove.toml`;
+the effective TARS `worktreeFiles` must be empty. A busy mount or incomplete
+removal remains visible in `tars status`; stop the processes reported by
+`clove ps` and retry the same `lane close`. If an interrupted creation reports
+leftovers, inspect `clove list` and `clove gc --json`. TARS does not apply GC.
+Clove can retain a branch with unpushed work; preserve or remove it deliberately
+before retrying close. A missing mount does not prevent selecting the lane.
+
 To abort a lane before approval, first stop both author and reviewer AoE
 sessions. Once AoE reports both tmux panes as dead, use the explicit override:
 

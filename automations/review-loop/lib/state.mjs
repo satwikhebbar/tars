@@ -55,6 +55,10 @@ export class StateStore {
         reviewer_evidence_json TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS clove_workspaces (
+        worktree_path TEXT PRIMARY KEY,
+        metadata_json TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS dispatched_events (
         worktree_path TEXT NOT NULL,
         event_key TEXT NOT NULL,
@@ -171,6 +175,8 @@ export class StateStore {
       .prepare(`INSERT INTO lanes (worktree_path, opencode_session_id, codex_session_id, author_session_id, reviewer_session_id, author_harness, reviewer_harness, author_tool, reviewer_tool, state, max_rounds, planning, planning_source, planning_reason, phase, plan_model, author_model, reviewer_model, transition_handoff_path, transition_workflow_id, transition_requested_at, transition_compaction_json, plan_verdict_path, plan_verdict_id, iteration_count, current_iteration, review_budget, review_budget_consumed, pr_review_reserve, invalid_resume_state, invalid_resume_phase, investigation_capture, author_evidence_json, reviewer_evidence_json, updated_at)
         VALUES (${Array(35).fill("?").join(", ")})
         ON CONFLICT(worktree_path) DO UPDATE SET
+          opencode_session_id = excluded.opencode_session_id,
+          codex_session_id = excluded.codex_session_id,
           author_session_id = excluded.author_session_id,
           reviewer_session_id = excluded.reviewer_session_id,
           author_harness = excluded.author_harness,
@@ -248,7 +254,37 @@ export class StateStore {
   }
 
   lanes() {
-    return this.database.prepare("SELECT * FROM lanes ORDER BY worktree_path").all().map(toLane).filter((lane) => lane.authorSessionId && lane.reviewerSessionId)
+    return this.database.prepare("SELECT * FROM lanes ORDER BY worktree_path").all().map(toLane).filter((lane) => {
+      const owner = this.cloveWorkspace(lane.worktreePath)
+      return lane.authorSessionId && lane.reviewerSessionId && lane.state !== "provisioning" && (!owner || owner.phase === "ready")
+    })
+  }
+
+  allLanes() {
+    return this.database.prepare("SELECT * FROM lanes ORDER BY worktree_path").all().map(toLane)
+  }
+
+  cloveWorkspace(worktreePath) {
+    const row = this.database.prepare("SELECT metadata_json FROM clove_workspaces WHERE worktree_path = ?").get(worktreePath)
+    return row ? JSON.parse(row.metadata_json) : null
+  }
+
+  saveCloveWorkspace(worktreePath, metadata) {
+    this.database.prepare("INSERT INTO clove_workspaces (worktree_path, metadata_json) VALUES (?, ?) ON CONFLICT(worktree_path) DO UPDATE SET metadata_json = excluded.metadata_json").run(worktreePath, JSON.stringify(metadata))
+  }
+
+  beginCloveLane(lane, metadata, issueUrl) {
+    this.database.exec("BEGIN IMMEDIATE")
+    try {
+      if (this.lane(lane.worktreePath) || this.cloveWorkspace(lane.worktreePath)) throw new Error(`A lane already owns ${lane.worktreePath}.`)
+      this.saveCloveWorkspace(lane.worktreePath, metadata)
+      this.saveLane(lane)
+      if (issueUrl) this.bindLaneIssue(lane.worktreePath, issueUrl)
+      this.database.exec("COMMIT")
+    } catch (error) {
+      this.database.exec("ROLLBACK")
+      throw error
+    }
   }
 
   deleteLane(worktreePath) {
@@ -259,6 +295,7 @@ export class StateStore {
     this.database.prepare("DELETE FROM human_plan_reviews WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM human_review_settings WHERE worktree_path = ?").run(worktreePath)
     this.database.prepare("DELETE FROM lanes WHERE worktree_path = ?").run(worktreePath)
+    this.database.prepare("DELETE FROM clove_workspaces WHERE worktree_path = ?").run(worktreePath)
   }
 
   liveTestReview(worktreePath) {

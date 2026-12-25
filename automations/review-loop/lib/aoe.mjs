@@ -136,7 +136,7 @@ export class AoeClient {
     await execFileAsync(this.command, args)
   }
 
-  async addSession(worktreePath, tool, title, { extraArgs = [], group, command } = {}) {
+  async addSession(worktreePath, tool, title, { extraArgs = [], group, command, start = true } = {}) {
     const before = await this.listSessions()
     const args = ["add", worktreePath, ...(command?.startsWith("opencode attach ") ? ["--cmd", command] : ["--tool", tool]), "--title", title]
     if (extraArgs.length) args.push("--extra-args", extraArgs.join(" "))
@@ -146,7 +146,7 @@ export class AoeClient {
     if (command && !command.startsWith("opencode attach ")) args.push("--cmd-override", command)
     await execFileAsync(this.command, args)
     const session = await this.findNewSession(before, tool)
-    await this.startSession(session.id)
+    if (start) await this.startSession(session.id)
     return session
   }
 

@@ -115,6 +115,39 @@ session receives its opening prompt. Source entries must exist; absolute paths
 and paths that escape either root are rejected. Keep `.tars/` ignored when the
 configuration names local secrets or machine-specific paths.
 
+### Clove workspaces
+
+On macOS, a repository can opt into [Clove](https://clove.fast/) for new
+lanes by installing Clove, initializing the repository with `clove init`, and
+setting its `.tars/config.json` to include:
+
+```json
+{
+  "workspaceProvider": "clove",
+  "worktreeFiles": []
+}
+```
+
+Put shared setup and local-file copy rules in the repository's `.clove.toml`;
+keep the actual local files and secrets out of Git. Clove owns image setup,
+refresh and file copying. Move any TARS `worktreeFiles` entries to Clove:
+TARS rejects a Clove lane when the effective configuration still contains
+such entries, including entries inherited from device defaults. An explicit
+empty array overrides inherited entries. Use `clove config`, `clove setup`
+and `clove refresh` to inspect and maintain the resolved setup.
+
+`lane start`, `lane recover` and `lane close` retain their usual roles. TARS
+records workspace ownership and uses Clove to remove it; other repositories
+continue to use AoE-managed worktrees. If a mount is busy, `lane close` reports
+pending cleanup and retains the lane. Stop the processes shown by `clove ps`
+and retry `lane close` with the same issue or worktree path. `tars status` also
+shows incomplete provisioning and cleanup. If Clove reports interrupted
+operation leftovers or retains a branch with unpushed commits, inspect and
+resolve those before retrying; TARS will not silently delete the retained work.
+Clove's `--force` can force-unmount a busy filesystem; TARS checks for processes
+before using it to discard dirty work. Repository-local databases, ports and
+external services follow the repository's own configuration.
+
 ### OpenCode planning agent
 
 For a plan-first lane with OpenCode as author, TARS launches its custom

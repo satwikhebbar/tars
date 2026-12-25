@@ -31,6 +31,7 @@ export async function loadLaneConfig({ repoPath, configPath }) {
     defaults: { ...global.defaults, ...project.defaults },
     harnesses: mergeHarnesses(global.harnesses, project.harnesses),
     worktreeFiles: project.worktreeFiles ?? global.worktreeFiles,
+    workspaceProvider: project.workspaceProvider,
   })
 }
 
@@ -53,7 +54,18 @@ export function normalizeConfig(config = {}) {
     defaults: { author: config.defaults?.author ?? "opencode", reviewer: config.defaults?.reviewer ?? "codex" },
     harnesses: config.harnesses ?? {},
     worktreeFiles: Array.isArray(config.worktreeFiles) ? config.worktreeFiles : [],
+    ...(config.workspaceProvider !== undefined ? { workspaceProvider: config.workspaceProvider } : {}),
   }
+}
+
+/** Validate workspace ownership before any lane resources are created. */
+export function workspaceProvider(config) {
+  const provider = config.workspaceProvider ?? "aoe"
+  if (!["aoe", "clove"].includes(provider)) throw new Error(`Unknown TARS workspaceProvider: ${provider}. Choose aoe or clove.`)
+  if (provider === "clove" && config.worktreeFiles?.length) {
+    throw new Error("Clove owns worktree file copying. Move TARS worktreeFiles to the repository's .clove.toml and set worktreeFiles to [] (including when inherited from device config).")
+  }
+  return provider
 }
 
 export function resolveHarness(config, key) {

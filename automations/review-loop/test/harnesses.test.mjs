@@ -5,10 +5,36 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { promisify } from "node:util"
-import { assertHarnessAvailable, loadHarnessConfig, loadLaneConfig, parseInstalledAoeTools, provisionConfiguredWorktreeFiles, provisionHarnessSkills, provisionInstalledHarnesses, provisionOpenCodePlanAgent, provisionTarsCli, provisionWorktreeHarnessRequirements, resolveHarness, resolveHarnessModel, saveHarnessConfig } from "../lib/harnesses.mjs"
+import { assertHarnessAvailable, loadHarnessConfig, loadLaneConfig, parseInstalledAoeTools, provisionConfiguredWorktreeFiles, provisionHarnessSkills, provisionInstalledHarnesses, provisionOpenCodePlanAgent, provisionTarsCli, provisionWorktreeHarnessRequirements, resolveHarness, resolveHarnessModel, saveHarnessConfig, workspaceProvider } from "../lib/harnesses.mjs"
 
 const ROOT = new URL("../../..", import.meta.url).pathname
 const execFileAsync = promisify(execFile)
+
+test("Clove opt-in survives config persistence and rejects inherited copying", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "tars-clove-config-"))
+  const home = await mkdtemp(join(tmpdir(), "tars-clove-home-"))
+  const original = process.env.XDG_CONFIG_HOME
+  process.env.XDG_CONFIG_HOME = home
+  try {
+    await saveHarnessConfig({ worktreeFiles: [".env"] })
+    await mkdir(join(repo, ".tars"), { recursive: true })
+    await writeFile(join(repo, ".tars", "config.json"), JSON.stringify({ workspaceProvider: "clove" }))
+    assert.throws(() => workspaceProvider({ workspaceProvider: "unknown" }), /Unknown TARS workspaceProvider/)
+    const inherited = await loadLaneConfig({ repoPath: repo })
+    assert.throws(() => workspaceProvider(inherited), /worktreeFiles/)
+    await writeFile(join(repo, ".tars", "config.json"), JSON.stringify({ workspaceProvider: "clove", worktreeFiles: [] }))
+    assert.equal(workspaceProvider(await loadLaneConfig({ repoPath: repo })), "clove")
+    await saveHarnessConfig({ workspaceProvider: "clove" })
+    await writeFile(join(repo, ".tars", "config.json"), "{}")
+    assert.equal(workspaceProvider(await loadLaneConfig({ repoPath: repo })), "aoe")
+    const explicit = join(home, "explicit.json")
+    await saveHarnessConfig({ workspaceProvider: "clove", worktreeFiles: [] }, explicit)
+    assert.equal(workspaceProvider(await loadLaneConfig({ repoPath: repo, configPath: explicit })), "clove")
+  } finally {
+    if (original === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = original
+  }
+})
 
 test("normalizes defaults and resolves custom AoE-backed harnesses", async () => {
   const directory = await mkdtemp(join(tmpdir(), "tars-config-"))

@@ -8,6 +8,7 @@ import { captureLaunchCommand, createOpenCodeEvidence, ensureOpenCodeServer, ope
 import { markedDispatch } from "./investigation-dispatch.mjs"
 import { assertLaneModels, readCodexDefaultModel } from "./models.mjs"
 import { issueKey } from "./issue-lanes.mjs"
+import { CloveClient } from "./clove.mjs"
 
 const execFileAsync = promisify(execFile)
 
@@ -77,7 +78,7 @@ export function setLaneLimits({ state, worktreePath, maxRounds, reviewBudget, re
 }
 
 /** Creates one AoE-managed implementation worktree and its reviewer session. */
-export async function startLane({ aoe, state, repoPath, issue, branch, worktreeName, maxRounds, openingPrompt, planning, planningSource, planningReason, authorModel, reviewerModel, planModel, roles, provision, validateModels = assertLaneModels, resolveCodexDefaultModel = readCodexDefaultModel, investigationCapture = false, captureRuntime, captureHome, humanReviewCriteria }) {
+export async function startLane({ aoe, state, repoPath, issue, branch, worktreeName, maxRounds, openingPrompt, planning, planningSource, planningReason, authorModel, reviewerModel, planModel, roles, provision, validateModels = assertLaneModels, resolveCodexDefaultModel = readCodexDefaultModel, investigationCapture = false, captureRuntime, captureHome, humanReviewCriteria, clove = null }) {
   roles ??= { author: { key: "opencode", tool: "opencode" }, reviewer: { key: "codex", tool: "codex" } }
   const openCodePlanning = planning === "required" && roles.author.key === "opencode"
   const codexPlanningModel = planning === "required" && roles.author.key === "codex" ? planModel : undefined
@@ -89,15 +90,34 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
   let reviewer
   let worktreePath
   let registered = false
+  let owner
+  let partial
+  let cloveRecorded = false
+  let cloveCreated = false
+  const savePartial = () => state.saveLane(partial)
   try {
-    author = await aoe.findOrCreateWorktreeSession(repoPath, branch, worktreeName, {
+    const authorOptions = {
       tool: roles.author.tool,
       extraArgs: capture && roles.author.key === "opencode" ? [] : [...(roles.author.launchArgs ?? []), ...authorLaunchArgs],
       command: captureLaunchCommand(roles.author, capture?.roles.author),
       requireNew: true,
       start: false,
-    })
-    worktreePath = author.path
+    }
+    if (clove) {
+      owner = await clove.prepare(repoPath, branch, worktreeName)
+      worktreePath = owner.path
+      partial = { worktreePath, authorSessionId: "", reviewerSessionId: "", authorHarness: roles.author.key, reviewerHarness: roles.reviewer.key, authorTool: roles.author.tool, reviewerTool: roles.reviewer.tool, state: "provisioning", maxRounds }
+      state.beginCloveLane(partial, owner, issue.url ? issueKey(issue.url) : null)
+      cloveRecorded = true
+      await clove.create(owner)
+      cloveCreated = true
+      author = await aoe.addSession(worktreePath, roles.author.tool, worktreeName, { ...authorOptions, group: groupForWorktree(worktreePath) })
+      partial.authorSessionId = author.id
+      savePartial()
+    } else {
+      author = await aoe.findOrCreateWorktreeSession(repoPath, branch, worktreeName, authorOptions)
+      worktreePath = author.path
+    }
     const group = groupForWorktree(worktreePath)
     await provision?.(worktreePath)
     if (codexPlanningModel && authorModel === undefined) {
@@ -116,7 +136,17 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       if (capture) capture.roles.author = authorNative
       await aoe.removeSession(author.id, { purge: true })
       author = null
-      author = await aoe.attachWorktreeSession(repoPath, branch, worktreeName, openCodeAttachCommand(authorNative), { group })
+      if (clove) {
+        partial.authorSessionId = ""
+        savePartial()
+        author = await aoe.addSession(worktreePath, roles.author.tool, worktreeName, { group, command: openCodeAttachCommand(authorNative), start: false })
+        partial.authorSessionId = author.id
+        partial.authorEvidence = authorNative
+        savePartial()
+        await aoe.startSession(author.id)
+      } else {
+        author = await aoe.attachWorktreeSession(repoPath, branch, worktreeName, openCodeAttachCommand(authorNative), { group })
+      }
       authorNative.aoeSessionId = author.id
     } else {
       await aoe.startSession(author.id)
@@ -130,7 +160,14 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
       extraArgs: reviewerNative ? [] : [...(roles.reviewer.launchArgs ?? []), ...modelArgs(reviewerModel)],
       group,
       command: reviewerNative ? openCodeAttachCommand(reviewerNative) : captureLaunchCommand(roles.reviewer, capture?.roles.reviewer),
+      ...(clove ? { start: false } : {}),
     })
+    if (clove) {
+      partial.reviewerSessionId = reviewer.id
+      partial.reviewerEvidence = reviewerNative
+      savePartial()
+      await aoe.startSession(reviewer.id)
+    }
     if (reviewerNative) reviewerNative.aoeSessionId = reviewer.id
     state.saveLane({
       worktreePath,
@@ -157,6 +194,7 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
     })
     if (humanReviewCriteria) state.saveHumanReviewSettings(worktreePath, { criteria: humanReviewCriteria, matched: [] })
     if (issue.url) state.bindLaneIssue?.(worktreePath, issueKey(issue.url))
+    if (owner) state.saveCloveWorkspace(worktreePath, { ...owner, phase: "ready" })
     registered = true
     const opening = capture ? markedDispatch(openingPrompt) : { message: openingPrompt, id: null }
     await aoe.send(author.id, opening.message)
@@ -164,9 +202,19 @@ export async function startLane({ aoe, state, repoPath, issue, branch, worktreeN
     return { worktreePath, authorSessionId: author.id, reviewerSessionId: reviewer.id, opencodeSessionId: author.id, codexSessionId: reviewer.id }
   } catch (error) {
     if (!registered) {
-      await cleanupFailedStart({ aoe, author, reviewer, worktreePath, repoPath, branch, capture, captureRuntime })
-      if (!capture) await stopOpenCodeServer(authorNative, captureRuntime).catch(() => {})
-      if (!capture) await stopOpenCodeServer(reviewerNative, captureRuntime).catch(() => {})
+      if (cloveRecorded) {
+        if (!cloveCreated) {
+          state.saveCloveWorkspace(worktreePath, { ...owner, phase: "creation-uncertain" })
+          error.message += `\nClove creation may be incomplete for ${worktreePath}. Inspect clove list and clove gc --json, then retry lane close --worktree ${worktreePath} --force.`
+        } else {
+          try { await closeCloveLane({ aoe, state, worktreePath, lane: partial, owner, clove, rollback: true }) }
+          catch (cleanupError) { error.message += `\nClove cleanup is pending for ${worktreePath}: ${cleanupError.message}. Resolve the blocker and retry lane close --worktree ${worktreePath} --force.` }
+        }
+      } else if (!clove) await cleanupFailedStart({ aoe, author, reviewer, worktreePath, repoPath, branch, capture, captureRuntime })
+      if (!capture && (!clove || !partial?.authorEvidence)) await stopOpenCodeServer(authorNative, captureRuntime).catch(() => {})
+      if (!capture && (!clove || !partial?.reviewerEvidence)) await stopOpenCodeServer(reviewerNative, captureRuntime).catch(() => {})
+      if (clove && capture && !partial?.authorEvidence) await stopOpenCodeServer(authorNative ?? capture.roles.author, captureRuntime).catch(() => {})
+      if (clove && capture && !partial?.reviewerEvidence) await stopOpenCodeServer(reviewerNative ?? capture.roles.reviewer, captureRuntime).catch(() => {})
     }
     throw error
   }
@@ -221,6 +269,8 @@ function modelArgs(model) {
 export async function closeLane({ aoe, state, worktreePath, force = false }) {
   const lane = normalizeLane(state.lane(worktreePath))
   if (!lane) throw new Error(`No registered lane for ${worktreePath}.`)
+  const owner = state.cloveWorkspace?.(worktreePath)
+  if (owner) return closeCloveLane({ aoe, state, worktreePath, lane, owner, force, clove: new CloveClient() })
   if (!isApprovedForRetirement(lane) && !force) {
     throw new Error(`Lane ${worktreePath} is ${lane.state}; only approved lanes can be closed.`)
   }
@@ -299,6 +349,42 @@ export async function closeLane({ aoe, state, worktreePath, force = false }) {
   return lane
 }
 
+/** Remove sessions without transferring ownership of the workspace to AoE. */
+export async function closeCloveLane({ aoe, state, worktreePath, lane, owner, force = false, rollback = false, clove }) {
+  if (!rollback && owner.phase !== "closing" && !isApprovedForRetirement(lane) && !force) {
+    throw new Error(`Lane ${worktreePath} is ${lane.state}; only approved lanes can be closed.`)
+  }
+  const sessions = await aoe.listSessions()
+  const ids = [lane.authorSessionId, lane.reviewerSessionId].filter(Boolean)
+  const expected = new Set(ids)
+  const trashed = await aoe.listTrashedSessionIds?.() ?? new Set()
+  const retained = ids.filter((id) => trashed.has(id))
+  if (retained.length) throw new Error(`AoE retains session(s) ${retained.join(", ")} in trash; restore or purge them before retrying lane close.`)
+  const unrelated = sessions.filter((session) => session.path === worktreePath && !expected.has(session.id))
+  if (unrelated.length) throw new Error(`Refusing to close ${worktreePath}: unrelated AoE session(s): ${unrelated.map((s) => s.id).join(", ")}.`)
+  const owned = sessions.filter((session) => expected.has(session.id))
+  for (const session of owned) {
+    const tool = session.id === lane.authorSessionId ? lane.authorTool : lane.reviewerTool
+    if (session.path !== worktreePath || session.tool !== tool) throw new Error(`AoE session ${session.id} no longer matches the registered lane.`)
+  }
+  if (!rollback && force && owned.length) await assertStoppedDeadSessions(aoe, owned.map((session) => session.id))
+  if (!rollback && owner.phase === "ready") await clove.mount(owner)
+  if (!force && await pathExists(worktreePath)) {
+    const { stdout } = await execFileAsync("git", ["-C", worktreePath, "status", "--porcelain", "--untracked-files=all"])
+    if (stdout.trim()) throw new Error(`Refusing to close ${worktreePath}: worktree has modified or untracked files; commit them or use --force.`)
+  }
+  state.saveCloveWorkspace(worktreePath, { ...owner, phase: "closing" })
+  for (const session of owned) await aoe.removeSession(session.id, { purge: true })
+  await stopOpenCodeServer(lane.authorEvidence)
+  await stopOpenCodeServer(lane.reviewerEvidence)
+  await clove.remove(owner, { force: force && !rollback })
+  const remaining = await aoe.listSessions()
+  if (remaining.some((session) => expected.has(session.id) || session.path === worktreePath)) throw new Error(`AoE still has sessions for ${worktreePath}; resolve them and retry lane close.`)
+  await aoe.deleteGroup(groupForWorktree(worktreePath))
+  state.deleteLane(worktreePath)
+  return lane
+}
+
 /** AoE can retain a worktree when its OpenCode owner was recreated with --cmd. */
 async function removeRetainedCaptureWorktree(worktreePath, { force }) {
   if (!await pathExists(worktreePath)) return
@@ -324,10 +410,15 @@ function isApprovedForRetirement(lane) {
  * The operator must explicitly resume/re-deliver a task afterwards, so recovery
  * cannot duplicate a push, pull-request operation, or handoff.
  */
-export async function recoverLane({ aoe, state, worktreePath, role, captureRuntime }) {
+export async function recoverLane({ aoe, state, worktreePath, role, captureRuntime, clove = new CloveClient() }) {
   const lane = normalizeLane(state.lane(worktreePath))
   if (!lane) throw new Error(`No registered lane for ${worktreePath}.`)
   if (role !== "author" && role !== "reviewer") throw new Error("lane recover requires --role author or --role reviewer.")
+  const owner = state.cloveWorkspace?.(worktreePath)
+  if (owner) {
+    if (owner.phase !== "ready") throw new Error(`Clove workspace is ${owner.phase}; finish lane close before recovering a session.`)
+    await clove.mount(owner)
+  }
 
   const sessionId = role === "author" ? lane.authorSessionId : lane.reviewerSessionId
   const expectedTool = role === "author" ? lane.authorTool : lane.reviewerTool
@@ -338,6 +429,7 @@ export async function recoverLane({ aoe, state, worktreePath, role, captureRunti
 
   const trashed = isTrashedSession(session)
   if (trashed) {
+    if (owner) throw new Error(`AoE moved session ${sessionId} to a trash worktree; inspect it before recovering this Clove lane.`)
     const restoreGitPointer = await prepareTrashedWorktreeGitPointer(session.path, worktreePath)
     let restored = false
     try {
@@ -429,7 +521,8 @@ function normalizeLane(lane) {
 export function worktreeForIssue(state, issueNumber) {
   const worktreeName = new RegExp(`^issue-${issueNumber}-[a-z0-9]+(?:-[a-z0-9]+)*$`)
   const issueUrl = new RegExp(`/issues/${issueNumber}/?$`, "i")
-  const matches = state.lanes().filter((lane) => {
+  const matches = (state.allLanes?.() ?? state.lanes()).filter((lane) => {
+    if (state.allLanes && (!lane.authorSessionId || !lane.reviewerSessionId) && !state.cloveWorkspace?.(lane.worktreePath)) return false
     const boundIssue = state.laneIssue?.(lane.worktreePath)
     if (boundIssue) return issueUrl.test(boundIssue)
     return worktreeName.test(lane.worktreePath.split("/").at(-1))
