@@ -130,7 +130,9 @@ setting its `.tars/config.json` to include:
 
 Put shared setup and local-file copy rules in the repository's `.clove.toml`;
 keep the actual local files and secrets out of Git. Clove owns image setup,
-refresh and file copying. Move any TARS `worktreeFiles` entries to Clove:
+refresh and file copying. Files selected for copying can be stored in Clove's
+local golden image as well as in lane workspaces, so protect and clean up those
+local copies as you would the originals. Move any TARS `worktreeFiles` entries to Clove:
 TARS rejects a Clove lane when the effective configuration still contains
 such entries, including entries inherited from device defaults. An explicit
 empty array overrides inherited entries. Use `clove config`, `clove setup`
